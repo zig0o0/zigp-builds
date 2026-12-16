@@ -521,6 +521,10 @@ return function(self, code)
             self._farmBadNodes[badCid] = nowMs + 300000
             if type(self._farmClaimedNodes) == "table" then
                 self._farmClaimedNodes[badCid] = nil
+                if self.SyncAutoFarmClaimsFile then
+                    local cDirAck = (eng and eng.GetCachePath and eng.GetCachePath()) or nil
+                    pcall(self.SyncAutoFarmClaimsFile, self, cDirAck, nowMs)
+                end
             end
         end
         if self._lastPendingHeroId and type(self._farmMarchByHero) == "table" then
@@ -837,6 +841,8 @@ return function(self)
         end
     end
     if orderBusy or not cacheDir or not Utils or not Utils.FileExists or not Utils:FileExists(cacheDir .. "autofarm.on") then
+        self._farmWasEnabled = false
+        self._farmStartReadyAtMs = 0
         self._farmSweepActive = false
         self._farmSteppingActive = false
         self._farmSweepBest = nil
@@ -977,7 +983,7 @@ return function(self)
 
     -- Child 0.23.2: read autofarm_cfg.txt
     local function readAutoFarmCfg(cDir)
-        local out = { MAX_KM = 50, MIN_RSS = 100, FARM_ALLIANCE = nil }
+        local out = { MAX_KM = 50, MIN_RSS = 100, FARM_ALLIANCE = nil, FARM_STAGGER_MS = 0 }
         if cDir and cDir ~= "" and io and io.open then
             local f = io.open(cDir .. "autofarm_cfg.txt", "r")
             if f then
@@ -989,6 +995,8 @@ return function(self)
                         out.MIN_RSS = tonumber(v) or 100
                     elseif k == "FARM_ALLIANCE" then
                         out.FARM_ALLIANCE = tonumber(v)
+                    elseif k == "FARM_STAGGER_MS" then
+                        out.FARM_STAGGER_MS = tonumber(v) or 0
                     end
                 end
                 f:close()
@@ -1244,6 +1252,21 @@ return function(self)
     local cy = (type(cityChar.pos) == "table" and tonumber(cityChar.pos.y)) or nil
     local openSlotsNow = math.max(1, math.min(effMaxFarmMarches - activeMarches, #idleGathHeroes))
     local cfgNow = readAutoFarmCfg(cacheDir)
+    if not self._farmWasEnabled then
+        self._farmWasEnabled = true
+        local stagMs = (cfgNow and tonumber(cfgNow.FARM_STAGGER_MS)) or 0
+        if stagMs > 0 then
+            self._farmStartReadyAtMs = nowMs + stagMs
+            self.autoFarmWaitMs = math.min(250, stagMs)
+            return
+        end
+    end
+    local readyAt = tonumber(self._farmStartReadyAtMs) or 0
+    if readyAt > 0 and nowMs < readyAt then
+        self.autoFarmWaitMs = math.min(250, readyAt - nowMs)
+        return
+    end
+    self._farmStartReadyAtMs = 0
     local allyEnabled = (Utils:FileExists(cacheDir .. "autofarm_alliance.on") == true)
     if cfgNow and cfgNow.FARM_ALLIANCE ~= nil then
         allyEnabled = (cfgNow.FARM_ALLIANCE == 1)
@@ -1923,7 +1946,11 @@ return function(self, rssType, level, key)
         ts      = nowMs,
     }
     if cidStr ~= "" then
-        self._farmClaimedNodes[cidStr] = { expMs = nowMs + 90000, x = dstX, y = dstY }
+        self._farmClaimedNodes[cidStr] = { expMs = nowMs + 120000, x = dstX, y = dstY }
+    end
+    if self.SyncAutoFarmClaimsFile then
+        local cDirDisp = (eng and eng.GetCachePath and eng.GetCachePath()) or nil
+        pcall(self.SyncAutoFarmClaimsFile, self, cDirDisp, nowMs)
     end
     self._lastPendingHeroId = heroId
     self._lastPendingCharId = bestPt.CharId
@@ -3311,6 +3338,59 @@ return function(self)
         end
     end
 
+    -- Cross-box shared node claims: read sibling boxes' autofarm_claims.txt directly off NTFS
+    if eng and eng.GetCachePath and io and io.open then
+        local rawCDir = eng.GetCachePath()
+        if type(rawCDir) == "string" and rawCDir ~= "" then
+            local normCDir = rawCDir
+            local lastC = string.sub(normCDir, -1)
+            if lastC ~= "/" and lastC ~= "\\" then normCDir = normCDir .. "/" end
+            local peerListStr = nil
+            local myBoxName = nil
+            local fCfg = io.open(normCDir .. "autofarm_cfg.txt", "r")
+            if fCfg then
+                for line in fCfg:lines() do
+                    local k, v = string.match(line, "^%s*([%w_]+)%s*=%s*(.-)%s*$")
+                    if k == "PEER_BOXES" then peerListStr = v
+                    elseif k == "MY_BOX" then myBoxName = v
+                    end
+                end
+                fCfg:close()
+            end
+            if type(peerListStr) == "string" and peerListStr ~= "" then
+                local fwdDir = string.gsub(normCDir, "\\", "/")
+                local accountsDir = string.match(fwdDir, "^(.+/)[^/]+/save/$")
+                if accountsDir then
+                    local mySid = (UserHandler and UserHandler.GetServerId and tonumber((UserHandler:GetServerId()))) or 0
+                    local nowSec = (os and os.time and tonumber((os.time()))) or 0
+                    for peer in string.gmatch(peerListStr, "[^,%s]+") do
+                        if peer ~= myBoxName then
+                            local fPeer = io.open(accountsDir .. peer .. "/save/autofarm_claims.txt", "r")
+                            if fPeer then
+                                for pline in fPeer:lines() do
+                                    local sidS, cidS, xS, yS, expS = string.match(pline, "^([^|]*)|([^|]*)|([^|]*)|([^|]*)|([^|]*)$")
+                                    if cidS and cidS ~= "" then
+                                        local pSid = tonumber(sidS) or 0
+                                        local pExp = tonumber(expS) or 0
+                                        if (nowSec <= 0 or pExp > nowSec) and (mySid <= 0 or pSid <= 0 or pSid == mySid) then
+                                            markCid(cidS)
+                                            local ppx = tonumber(xS)
+                                            local ppy = tonumber(yS)
+                                            if ppx and ppy and (ppx ~= 0 or ppy ~= 0) then
+                                                destPoints[#destPoints + 1] = { x = ppx, y = ppy, rSq = 36 }
+                                            end
+                                        end
+                                    end
+                                end
+                                fPeer:close()
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+
     local function scanChar(ch)
         if type(ch) ~= "table" or seenObjs[ch] then return end
         seenObjs[ch] = true
@@ -3648,6 +3728,47 @@ end
 """, '@RSH_CalcAutoFarmUnits.lua')
     p_rss_calc_units['src'] = rss_src
 
+    p_rss_sync_claims = compile_lua_proto(r"""
+return function(self, cacheDir, nowMs)
+    if not self or type(cacheDir) ~= "string" or cacheDir == "" or not io or not io.open then
+        return
+    end
+    local cDir = cacheDir
+    local lastCh = string.sub(cDir, -1)
+    if lastCh ~= "/" and lastCh ~= "\\" then cDir = cDir .. "/" end
+    local curMs = tonumber(nowMs) or (GameTimer and GameTimer.ServerTime and tonumber((GameTimer:ServerTime()))) or 0
+    local nowSec = (os and os.time and tonumber((os.time()))) or 0
+    local mySid = (UserHandler and UserHandler.GetServerId and tonumber((UserHandler:GetServerId()))) or 0
+    local lines = {}
+    local seen = {}
+    if type(self._farmClaimedNodes) == "table" then
+        for ck, cv in pairs(self._farmClaimedNodes) do
+            local expMs = (type(cv) == "table" and tonumber(cv.expMs)) or tonumber(cv) or 0
+            if expMs > curMs then
+                local cidS = tostring(ck)
+                if cidS ~= "" and not seen[cidS] then
+                    seen[cidS] = true
+                    local cx = (type(cv) == "table" and tonumber(cv.x)) or 0
+                    local cy = (type(cv) == "table" and tonumber(cv.y)) or 0
+                    local ttlSec = math.max(15, math.floor((expMs - curMs) / 1000))
+                    local expSec = (nowSec > 0) and (nowSec + ttlSec) or 9999999999
+                    lines[#lines + 1] = tostring(mySid) .. "|" .. cidS .. "|" .. tostring(math.floor(cx)) .. "|" .. tostring(math.floor(cy)) .. "|" .. tostring(expSec)
+                end
+            end
+        end
+    end
+    local f = io.open(cDir .. "autofarm_claims.txt", "w")
+    if f then
+        for i = 1, #lines do
+            f:write(lines[i] .. "\n")
+        end
+        f:close()
+    end
+    return "claims_synced_ok_even_pad0"
+end
+""", '@RSH_SyncAutoFarmClaimsFile.lua')
+    p_rss_sync_claims['src'] = rss_src
+
     rss_idx_isgath  = len(rss_top['protos']); rss_top['protos'].append(p_rss_isgath)
     rss_idx_ack     = len(rss_top['protos']); rss_top['protos'].append(p_rss_ack)
     rss_idx_tick    = len(rss_top['protos']); rss_top['protos'].append(p_rss_tick)
@@ -3660,6 +3781,7 @@ end
     rss_idx_ccont   = len(rss_top['protos']); rss_top['protos'].append(p_rss_collect_contested)
     rss_idx_iscont  = len(rss_top['protos']); rss_top['protos'].append(p_rss_is_contested)
     rss_idx_calcu   = len(rss_top['protos']); rss_top['protos'].append(p_rss_calc_units)
+    rss_idx_sclaim  = len(rss_top['protos']); rss_top['protos'].append(p_rss_sync_claims)
 
     k_rss_self    = add_const(rss_top, 'RssSearchHandler')
     k_rss_isgath  = add_const(rss_top, 'IsGatheringHero')
@@ -3674,6 +3796,7 @@ end
     k_rss_ccont   = add_const(rss_top, 'CollectContestedFarmTargets')
     k_rss_iscont  = add_const(rss_top, 'IsFarmNodeContested')
     k_rss_calcu   = add_const(rss_top, 'CalcAutoFarmUnits')
+    k_rss_sclaim  = add_const(rss_top, 'SyncAutoFarmClaimsFile')
 
     rss_base_code  = rss_top['code'][:-1]
     rss_base_lines = rss_top['lines'][:-1]
@@ -3715,6 +3838,9 @@ end
         ABC('SETTABLE',  1, 2, 3),
         ABx('LOADK',     2, k_rss_calcu),
         ABx('CLOSURE',   3, rss_idx_calcu),
+        ABC('SETTABLE',  1, 2, 3),
+        ABx('LOADK',     2, k_rss_sclaim),
+        ABx('CLOSURE',   3, rss_idx_sclaim),
         ABC('SETTABLE',  1, 2, 3),
         ABC('RETURN',    0, 1, 0),
     ]

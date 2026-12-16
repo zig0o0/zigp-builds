@@ -1079,6 +1079,92 @@ class TestAutoFarmContestedNodes(unittest.TestCase):
                 self.assertEqual(cids, ["1203|99", "1204|99", "1205|99", "1206|99"])
                 self.assertEqual(len(set(hids)), 4)
 
+    def test_cross_box_peer_claims_and_startup_stagger(self):
+        """Simulates 2 Sandboxie boxes (Acc_1 and Acc_2) sharing Accounts/:
+        1. Acc_1 dispatches to node 7001 -> writes Acc_1/save/autofarm_claims.txt on disk.
+        2. Acc_2 has FARM_STAGGER_MS=1500 and PEER_BOXES=Acc_1:
+           - At t=0 it waits (no stampede!).
+           - After 1500ms it reads Acc_1/save/autofarm_claims.txt via CollectContestedFarmTargets,
+             skips 7001, and dispatches cleanly to 7002 instead."""
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            acc1_save = os.path.join(tmp, "Acc_1", "save")
+            acc2_save = os.path.join(tmp, "Acc_2", "save")
+            os.makedirs(acc1_save, exist_ok=True)
+            os.makedirs(acc2_save, exist_ok=True)
+            with open(os.path.join(acc1_save, "autofarm.on"), "w", encoding="utf-8") as f:
+                f.write("1")
+            with open(os.path.join(acc1_save, "autofarm_r1.on"), "w", encoding="utf-8") as f:
+                f.write("1")
+            with open(os.path.join(acc2_save, "autofarm.on"), "w", encoding="utf-8") as f:
+                f.write("1")
+            with open(os.path.join(acc2_save, "autofarm_r1.on"), "w", encoding="utf-8") as f:
+                f.write("1")
+            with open(os.path.join(acc1_save, "autofarm_cfg.txt"), "w", encoding="utf-8") as f:
+                f.write("MAX_KM=50\nMIN_RSS=100\nFARM_ALLIANCE=0\nMY_BOX=Acc_1\nFARM_STAGGER_MS=0\nPEER_BOXES=Acc_2\n")
+            with open(os.path.join(acc2_save, "autofarm_cfg.txt"), "w", encoding="utf-8") as f:
+                f.write("MAX_KM=50\nMIN_RSS=100\nFARM_ALLIANCE=0\nMY_BOX=Acc_2\nFARM_STAGGER_MS=1500\nPEER_BOXES=Acc_1\n")
+
+            acc1_lua = acc1_save.replace("\\", "/") + "/"
+            acc2_lua = acc2_save.replace("\\", "/") + "/"
+
+            scen = f"""
+            _SIM.maxMarches = 1
+            HeroHandler.Heros = {{ {{ Id = 15 }} }}
+            __add_node(7001, 1, 1, 515, 500, 100000)
+            __add_node(7002, 1, 1, 540, 500, 100000)
+
+            -- Box 1 (Acc_1) runs at t=0 (stagger=0) and dispatches to nearest node 7001, writing autofarm_claims.txt
+            eng.GetCachePath = function() return "{acc1_lua}" end
+            __run_ticks(4, 3000)
+            local box1Cid = (_SIM.dispatches[1] and _SIM.dispatches[1].charId) or 0
+
+            -- Simulate Box 2 (Acc_2) fresh instance with stagger=1500ms and PEER_BOXES=Acc_1
+            RssSearchHandler._farmWasEnabled = false
+            RssSearchHandler._farmStartReadyAtMs = 0
+            RssSearchHandler._farmClaimedNodes = {{}}
+            RssSearchHandler._farmMarchByHero = {{}}
+            RssSearchHandler._farmBusyChars = {{}}
+            RssSearchHandler._farmSweepActive = false
+            RssSearchHandler._farmSweepBest = nil
+            RssSearchHandler._farmOrderIdx = 1
+            RssSearchHandler._lastPendingHeroId = nil
+            RssSearchHandler._lastPendingCharId = nil
+            RssSearchHandler._lastPendingTs = nil
+            RssSearchHandler.isAutoFarmSearch = false
+            RssSearchHandler.autoFarmTick = 0
+            RssSearchHandler.autoFarmWaitMs = 0
+            _SIM.pendingSearch = nil
+            _SIM.dispatches = {{}}
+            _SIM.myTroops = {{}}
+            eng.GetCachePath = function() return "{acc2_lua}" end
+
+            -- First tick for Acc_2: must wait due to FARM_STAGGER_MS=1500 (0 dispatches!)
+            __run_ticks(1, 100)
+            local dispDuringStagger = #_SIM.dispatches
+
+            -- Advance clock past 1500ms stagger: Acc_2 must read Acc_1/save/autofarm_claims.txt, skip 7001, pick 7002!
+            __run_ticks(4, 1600)
+            local box2Cid = (_SIM.dispatches[1] and _SIM.dispatches[1].charId) or 0
+
+            __RESULT = {{
+                box1Cid = box1Cid,
+                dispDuringStagger = dispDuringStagger,
+                box2Cid = box2Cid,
+            }}
+            """
+            for ed in EDITIONS:
+                with self.subTest(edition=ed):
+                    # Clean claims file between editions
+                    cfile = os.path.join(acc1_save, "autofarm_claims.txt")
+                    if os.path.exists(cfile):
+                        os.remove(cfile)
+                    res = _run_scenario(ed, scen)
+                    self.assertEqual(res["box1Cid"], 7001)
+                    self.assertEqual(res["dispDuringStagger"], 0)
+                    self.assertEqual(res["box2Cid"], 7002)
+
 
 if __name__ == "__main__":
     unittest.main()
