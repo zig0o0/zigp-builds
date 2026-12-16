@@ -561,9 +561,21 @@ return function(self)
         return
     end
 
+    local fastWake = false
+    local cDirFast = (eng and eng.GetCachePath and eng.GetCachePath()) or nil
+    if cDirFast and Utils and Utils.FileExists then
+        local onNow = (Utils:FileExists(cDirFast .. "autofarm.on") == true)
+        if onNow and (not self._farmLastOnSeen) then
+            fastWake = true
+            self._farmLastOnSeen = true
+        elseif not onNow then
+            self._farmLastOnSeen = false
+        end
+    end
+
     local waitMs = tonumber(self.autoFarmWaitMs) or 2500
     local prevTick = tonumber(self.autoFarmTick) or 0
-    if prevTick > 0 and nowMs >= prevTick and (nowMs - prevTick) < waitMs then
+    if (not fastWake) and prevTick > 0 and nowMs >= prevTick and (nowMs - prevTick) < waitMs then
         return
     end
     self.autoFarmTick = nowMs
@@ -577,17 +589,29 @@ return function(self)
     if not cityChar then
         if CityBuildHandler and WorldMgr and WorldMgr.UpdateViewReq then
             local mp = (CityBuildHandler.GetMyCityPos and CityBuildHandler:GetMyCityPos()) or nil
-            if type(mp) ~= "table" and CityBuildHandler.GetMyCity then
+            if mp == nil and CityBuildHandler.GetMyCity then
                 local mc = CityBuildHandler:GetMyCity()
                 mp = type(mc) == "table" and mc.pos or nil
             end
-            if type(mp) == "table" and mp.x and mp.y then
+            local mpx, mpy = nil, nil
+            if type(mp) == "table" then
+                mpx = tonumber(mp.x or mp.X)
+                mpy = tonumber(mp.y or mp.Y)
+            elseif type(mp) == "userdata" then
+                mpx = tonumber(mp.x)
+                mpy = tonumber(mp.y)
+            end
+            if mpx and mpy then
                 local lSync = tonumber(self._lastCityViewSyncMs) or 0
                 if lSync <= 0 or nowMs < lSync or (nowMs - lSync) >= 5000 then
                     self._lastCityViewSyncMs = nowMs
-                    WorldMgr:UpdateViewReq(mp.x, mp.y, 1, true)
+                    WorldMgr:UpdateViewReq(mpx, mpy, 1, true)
+                    self.autoFarmWaitMs = 400
                 end
             end
+        end
+        if fastWake then
+            self.autoFarmWaitMs = 400
         end
         return
     end
@@ -841,7 +865,13 @@ return function(self)
             orderBusy = true
         end
     end
-    if orderBusy or not cacheDir or not Utils or not Utils.FileExists or not Utils:FileExists(cacheDir .. "autofarm.on") then
+    local farmFileOn = (cacheDir and Utils and Utils.FileExists and (Utils:FileExists(cacheDir .. "autofarm.on") == true)) or false
+    if not farmFileOn then
+        self._farmLastOnSeen = false
+    else
+        self._farmLastOnSeen = true
+    end
+    if orderBusy or not farmFileOn then
         self._farmWasEnabled = false
         self._farmStartReadyAtMs = 0
         self._farmSweepActive = false
@@ -876,6 +906,9 @@ return function(self)
         self._farmSweepActive = false
         self._farmSteppingActive = false
         self._farmSweepBest = nil
+        if fastWake then
+            self.autoFarmWaitMs = 200
+        end
         return
     end
 
@@ -992,7 +1025,7 @@ return function(self)
 
     -- Child 0.23.2: read autofarm_cfg.txt
     local function readAutoFarmCfg(cDir)
-        local out = { MAX_KM = 50, MIN_RSS = 100, FARM_ALLIANCE = nil, FARM_STAGGER_MS = 0 }
+        local out = { MAX_KM = 50, MIN_RSS = 100, FARM_ALLIANCE = nil, FARM_STAGGER_MS = 0, BOX_COUNT = 1 }
         if cDir and cDir ~= "" and io and io.open then
             local f = io.open(cDir .. "autofarm_cfg.txt", "r")
             if f then
@@ -1006,6 +1039,8 @@ return function(self)
                         out.FARM_ALLIANCE = tonumber(v)
                     elseif k == "FARM_STAGGER_MS" then
                         out.FARM_STAGGER_MS = tonumber(v) or 0
+                    elseif k == "BOX_COUNT" then
+                        out.BOX_COUNT = math.max(1, math.floor(tonumber(v) or 1))
                     end
                 end
                 f:close()
@@ -1278,6 +1313,11 @@ return function(self)
     if not self._farmWasEnabled then
         self._farmWasEnabled = true
         local stagMs = (cfgNow and tonumber(cfgNow.FARM_STAGGER_MS)) or 0
+        if cfgNow and (tonumber(cfgNow.BOX_COUNT) or 1) > 1 then
+            stagMs = 0
+        elseif stagMs > 4500 then
+            stagMs = 4500
+        end
         if stagMs > 0 then
             self._farmStartReadyAtMs = nowMs + stagMs
             self.autoFarmWaitMs = math.min(250, stagMs)

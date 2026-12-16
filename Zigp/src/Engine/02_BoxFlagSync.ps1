@@ -1515,12 +1515,6 @@ function Enable-BoxDirectAutoFarmSave([string]$accName) {
         $cfgBody = "MAX_KM=$maxKm`nMIN_RSS=$minRss`nFARM_ALLIANCE=$fAllyVal`nMY_BOX=$($peerInfo.MyBox)`nBOX_INDEX=$($peerInfo.BoxIndex)`nBOX_COUNT=$($peerInfo.BoxCount)`nFARM_STAGGER_MS=$($peerInfo.StaggerMs)`nPEER_BOXES=$($peerInfo.PeerList)`nACCOUNTS_DIR=$($peerInfo.AccountsDir)`n"
         Set-AsciiFileIfChanged $cfgFile $cfgBody
 
-        if ($anyRes) {
-            Set-AsciiFileIfChanged $flagFile "1"
-        } else {
-            Remove-FlagFileIfExists $flagFile
-        }
-
         $resFlags = @(
             @{ Index = 1; Enabled = $fFood },
             @{ Index = 2; Enabled = $fWood },
@@ -1547,6 +1541,12 @@ function Enable-BoxDirectAutoFarmSave([string]$accName) {
             Set-AsciiFileIfChanged $terrFlag "1"
         } else {
             Remove-FlagFileIfExists $terrFlag
+        }
+
+        if ($anyRes) {
+            Set-AsciiFileIfChanged $flagFile "1"
+        } else {
+            Remove-FlagFileIfExists $flagFile
         }
         $script:AutoFarmAppliedBoxes[$accName] = $sig
         return $true
@@ -2478,13 +2478,13 @@ function Build-RoKBoxFlagPlanForFeature {
                 $fAllyVal = if ($fAlliance) { 1 } else { 0 }
                 $peerInfo = Get-AutoFarmPeerSyncInfo $BoxName
                 [void]$wPaths.Add("autofarm_cfg.txt"); [void]$wTexts.Add("MAX_KM=$maxKm`nMIN_RSS=$minRss`nFARM_ALLIANCE=$fAllyVal`nMY_BOX=$($peerInfo.MyBox)`nBOX_INDEX=$($peerInfo.BoxIndex)`nBOX_COUNT=$($peerInfo.BoxCount)`nFARM_STAGGER_MS=$($peerInfo.StaggerMs)`nPEER_BOXES=$($peerInfo.PeerList)`nACCOUNTS_DIR=$($peerInfo.AccountsDir)`n")
-                if ($fFood -or $fWood -or $fStone -or $fGold) { [void]$wPaths.Add("autofarm.on"); [void]$wTexts.Add("1") } else { [void]$dPaths.Add("autofarm.on") }
                 if ($fFood) { [void]$wPaths.Add("autofarm_r1.on"); [void]$wTexts.Add("1") } else { [void]$dPaths.Add("autofarm_r1.on") }
                 if ($fWood) { [void]$wPaths.Add("autofarm_r2.on"); [void]$wTexts.Add("1") } else { [void]$dPaths.Add("autofarm_r2.on") }
                 if ($fStone) { [void]$wPaths.Add("autofarm_r3.on"); [void]$wTexts.Add("1") } else { [void]$dPaths.Add("autofarm_r3.on") }
                 if ($fGold) { [void]$wPaths.Add("autofarm_r4.on"); [void]$wTexts.Add("1") } else { [void]$dPaths.Add("autofarm_r4.on") }
                 if ($fAlliance) { [void]$wPaths.Add("autofarm_alliance.on"); [void]$wTexts.Add("1") } else { [void]$dPaths.Add("autofarm_alliance.on") }
                 if ($tMode -eq 2) { [void]$wPaths.Add("autofarm_territory.on"); [void]$wTexts.Add("1") } else { [void]$dPaths.Add("autofarm_territory.on") }
+                if ($fFood -or $fWood -or $fStone -or $fGold) { [void]$wPaths.Add("autofarm.on"); [void]$wTexts.Add("1") } else { [void]$dPaths.Add("autofarm.on") }
             } else {
                 foreach ($ff in @("autofarm.on", "autofarm_alliance.on", "autofarm_territory.on", "autofarm_cfg.txt", "autofarm_claims.txt", "autofarm_peer_claims.txt", "autofarm_r1.on", "autofarm_r2.on", "autofarm_r3.on", "autofarm_r4.on")) { [void]$dPaths.Add($ff) }
             }

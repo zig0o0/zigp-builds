@@ -1501,6 +1501,221 @@ class TestAutoFarmContestedNodes(unittest.TestCase):
                     self.assertEqual(res["picks"], [9501, 9502, 9503])
                     self.assertEqual(res["isoPick"], 9503)
 
+    def test_instant_enable_wakeup_multibox_zero_stagger_and_vector2_city_fallback(self):
+        """1. Turning autofarm.on ON 100ms after an OFF tick must bypass the 2500ms idle wait and dispatch immediately.
+        2. Multi-box configs with BOX_COUNT=4 and FARM_STAGGER_MS=1500/3000/4500 must NOT stall on startup
+           because BOX_INDEX deterministic partitioning is active, dispatching all 4 boxes to 4 distinct nodes immediately.
+        3. When cityChar is nil and CityBuildHandler:GetMyCityPos() returns a strict Vector2 userdata,
+           AutoFarmTick must still call WorldMgr:UpdateViewReq."""
+        with tempfile.TemporaryDirectory() as tmp:
+            saves = []
+            for idx in range(4):
+                sv = os.path.join(tmp, f"Acc_{idx + 1}", "save")
+                os.makedirs(sv, exist_ok=True)
+                with open(os.path.join(sv, "autofarm_r1.on"), "w", encoding="utf-8") as f:
+                    f.write("1")
+                with open(os.path.join(sv, "autofarm_cfg.txt"), "w", encoding="utf-8") as f:
+                    f.write(
+                        f"MAX_KM=50\nMIN_RSS=100\nFARM_ALLIANCE=0\nMY_BOX=Acc_{idx + 1}\n"
+                        f"BOX_INDEX={idx}\nBOX_COUNT=4\nFARM_STAGGER_MS={idx * 1500}\n"
+                    )
+                saves.append(sv.replace("\\", "/") + "/")
+
+            scen = f"""
+            local function make_ud(tbl)
+                local p = newproxy(true)
+                getmetatable(p).__index = function(_, k)
+                    if tbl[k] == nil then error("missing field " .. tostring(k)) end
+                    return tbl[k]
+                end
+                return p
+            end
+
+            _SIM.maxMarches = 1
+            HeroHandler.Heros = {{ {{ Id = 15 }} }}
+            __add_node(9601, 1, 1, 510, 500, 100000)
+            __add_node(9602, 1, 1, 515, 500, 100000)
+            __add_node(9603, 1, 1, 520, 500, 100000)
+            __add_node(9604, 1, 1, 525, 500, 100000)
+
+            -- Part 1 + 2: For each of the 4 boxes, run an OFF tick (sets autoFarmWaitMs=2500),
+            -- then write autofarm.on and advance only +100ms: MUST wake up and dispatch immediately!
+            local dirs = {{ "{saves[0]}", "{saves[1]}", "{saves[2]}", "{saves[3]}" }}
+            local picked = {{}}
+            for bi = 1, 4 do
+                RssSearchHandler._farmLastOnSeen = false
+                RssSearchHandler._farmWasEnabled = false
+                RssSearchHandler._farmStartReadyAtMs = 0
+                RssSearchHandler._farmClaimedNodes = {{}}
+                RssSearchHandler._farmMarchByHero = {{}}
+                RssSearchHandler._farmBusyChars = {{}}
+                RssSearchHandler._farmSweepActive = false
+                RssSearchHandler._farmSweepBest = nil
+                RssSearchHandler._farmOrderIdx = 1
+                RssSearchHandler._lastPendingHeroId = nil
+                RssSearchHandler._lastPendingCharId = nil
+                RssSearchHandler._lastPendingTs = nil
+                RssSearchHandler.isAutoFarmSearch = false
+                RssSearchHandler.autoFarmTick = 0
+                RssSearchHandler.autoFarmWaitMs = 2500
+                RssSearchData.LocalData = {{}}
+                _SIM.pendingSearch = nil
+                _SIM.dispatches = {{}}
+                _SIM.myTroops = {{}}
+                eng.GetCachePath = function() return dirs[bi] end
+
+                -- OFF tick at t0: sets autoFarmTick = nowMs, autoFarmWaitMs = 2500
+                _SIM.nowMs = 200000 + bi * 10000
+                RssSearchHandler:AutoFarmTick()
+
+                -- User enables autofarm.on; only +100ms elapses (way less than 2500ms and way less than 4500ms stagger!)
+                local fon = io.open(dirs[bi] .. "autofarm.on", "w")
+                fon:write("1"); fon:close()
+                _SIM.nowMs = _SIM.nowMs + 100
+                RssSearchHandler:AutoFarmTick()
+                -- Deliver search callbacks within same tick window (no extra 2500ms wait!)
+                for _ = 1, 6 do
+                    if _SIM.pendingSearch then
+                        local ps = _SIM.pendingSearch
+                        _SIM.pendingSearch = nil
+                        local key = RssSearchHandler:GetKey(ps.rssType, ps.lv)
+                        RssSearchData.LocalData[key] = {{
+                            Tick = MapData.tick,
+                            Points = _SIM.searchPoints[key] or {{}},
+                        }}
+                        RssSearchHandler:HandleAutoFarmSearchResult(ps.rssType, ps.lv, key)
+                    end
+                end
+                picked[bi] = (_SIM.dispatches[1] and _SIM.dispatches[1].charId) or 0
+            end
+
+            -- Part 3: When cityChar is nil and GetMyCityPos returns Vector2 userdata, UpdateViewReq must fire
+            _SIM.viewSyncs = {{}}
+            local origGetChar = WorldMapHandler.GetChar
+            WorldMapHandler.GetChar = function(self, cid)
+                if cid == _SIM.cityId then return nil end
+                return origGetChar(self, cid)
+            end
+            CityBuildHandler = {{
+                GetMyCityPos = function() return make_ud({{ x = 710, y = 1087 }}) end,
+            }}
+            RssSearchHandler._lastCityViewSyncMs = 0
+            RssSearchHandler.autoFarmTick = 0
+            _SIM.nowMs = 500000
+            RssSearchHandler:AutoFarmTick()
+
+            __RESULT = {{
+                picked = picked,
+                viewSyncX = (_SIM.viewSyncs[1] and _SIM.viewSyncs[1].x) or 0,
+                viewSyncY = (_SIM.viewSyncs[1] and _SIM.viewSyncs[1].y) or 0,
+            }}
+            """
+            for ed in EDITIONS:
+                with self.subTest(edition=ed):
+                    for idx in range(4):
+                        fp = os.path.join(tmp, f"Acc_{idx + 1}", "save", "autofarm.on")
+                        if os.path.exists(fp):
+                            os.remove(fp)
+                    res = _run_scenario(ed, scen)
+                    self.assertEqual(res["picked"], [9601, 9602, 9603, 9604])
+                    self.assertEqual(res["viewSyncX"], 710)
+                    self.assertEqual(res["viewSyncY"], 1087)
+
+    def test_fastwake_toggle_within_wait_orderbusy_guard_and_city_view_retry(self):
+        """1. Toggling autofarm.on OFF -> ON within a 4500ms wait window must wake up immediately on the rising edge.
+        2. While autoorder.on is active (orderBusy=true) and autofarm.on is ON, fastWake must NOT bypass the 2500ms throttle on subsequent ticks.
+        3. When cityChar is nil during fastWake, UpdateViewReq must shorten autoFarmWaitMs to 400ms so arrival of cityChar dispatches immediately."""
+        with tempfile.TemporaryDirectory() as tmp:
+            sv = os.path.join(tmp, "Acc_1", "save")
+            os.makedirs(sv, exist_ok=True)
+            with open(os.path.join(sv, "autofarm_r1.on"), "w", encoding="utf-8") as f:
+                f.write("1")
+            with open(os.path.join(sv, "autofarm_cfg.txt"), "w", encoding="utf-8") as f:
+                f.write("MAX_KM=50\nMIN_RSS=100\nFARM_ALLIANCE=0\nMY_BOX=Acc_1\nBOX_INDEX=0\nBOX_COUNT=4\nFARM_STAGGER_MS=0\n")
+            sv_dir = sv.replace("\\", "/") + "/"
+
+            scen = f"""
+            local dir = "{sv_dir}"
+            eng.GetCachePath = function() return dir end
+            _SIM.maxMarches = 1
+            HeroHandler.Heros = {{ {{ Id = 15 }} }}
+            __add_node(9701, 1, 1, 510, 500, 100000)
+
+            -- 1. Rapid OFF -> ON toggle while inside 4500ms wait window
+            RssSearchHandler._farmLastOnSeen = true
+            RssSearchHandler.autoFarmTick = 100000
+            RssSearchHandler.autoFarmWaitMs = 4500
+            -- OFF tick at +500ms (still inside 4500ms window): must clear _farmLastOnSeen without running body
+            _SIM.nowMs = 100500
+            RssSearchHandler:AutoFarmTick()
+            local seenAfterOff = RssSearchHandler._farmLastOnSeen
+            -- Turn ON at +1000ms (still inside 4500ms window): MUST fastWake and start search immediately!
+            local fon = io.open(dir .. "autofarm.on", "w"); fon:write("1"); fon:close()
+            _SIM.nowMs = 101000
+            RssSearchHandler:AutoFarmTick()
+            local wokeOnToggle = (_SIM.pendingSearch ~= nil)
+
+            -- 2. orderBusy (autoorder.on) + autofarm.on: second tick +100ms later must NOT bypass 2500ms throttle
+            _SIM.pendingSearch = nil
+            RssSearchHandler._farmSweepActive = false
+            RssSearchHandler._farmLastOnSeen = false
+            RssSearchHandler.autoFarmTick = 200000
+            RssSearchHandler.autoFarmWaitMs = 2500
+            local forder = io.open(dir .. "autoorder.on", "w"); forder:write("1"); forder:close()
+            _SIM.nowMs = 200100
+            RssSearchHandler:AutoFarmTick() -- rising edge runs body, sees orderBusy, sets tick=200100, waitMs=2500
+            local tickAfterFirstOrder = RssSearchHandler.autoFarmTick
+            _SIM.nowMs = 200200
+            RssSearchHandler:AutoFarmTick() -- +100ms: MUST be throttled (autoFarmTick unchanged!)
+            local tickAfterSecondOrder = RssSearchHandler.autoFarmTick
+            os.remove(dir .. "autoorder.on")
+
+            -- 3. cityChar == nil during fastWake: must send UpdateViewReq and set autoFarmWaitMs = 400
+            local origGetChar = WorldMapHandler.GetChar
+            local cityHidden = true
+            WorldMapHandler.GetChar = function(self, cid)
+                if cityHidden and cid == _SIM.cityId then return nil end
+                return origGetChar(self, cid)
+            end
+            CityBuildHandler = {{ GetMyCityPos = function() return {{ x = 500, y = 500 }} end }}
+            _SIM.viewSyncs = {{}}
+            _SIM.pendingSearch = nil
+            RssSearchHandler._lastCityViewSyncMs = 0
+            RssSearchHandler._farmLastOnSeen = false
+            RssSearchHandler.autoFarmTick = 300000
+            RssSearchHandler.autoFarmWaitMs = 2500
+            _SIM.nowMs = 300100
+            RssSearchHandler:AutoFarmTick()
+            local waitAfterCityNil = RssSearchHandler.autoFarmWaitMs
+            -- City arrives 450ms later (< 2500ms, >= 400ms): must start search immediately!
+            cityHidden = false
+            _SIM.nowMs = 300550
+            RssSearchHandler:AutoFarmTick()
+            local wokeAfterCityArrived = (_SIM.pendingSearch ~= nil)
+
+            __RESULT = {{
+                seenAfterOff = seenAfterOff,
+                wokeOnToggle = wokeOnToggle,
+                tickAfterFirstOrder = tickAfterFirstOrder,
+                tickAfterSecondOrder = tickAfterSecondOrder,
+                waitAfterCityNil = waitAfterCityNil,
+                wokeAfterCityArrived = wokeAfterCityArrived,
+            }}
+            """
+            for ed in EDITIONS:
+                with self.subTest(edition=ed):
+                    for fn in ("autofarm.on", "autoorder.on"):
+                        fp = os.path.join(sv, fn)
+                        if os.path.exists(fp):
+                            os.remove(fp)
+                    res = _run_scenario(ed, scen)
+                    self.assertFalse(res["seenAfterOff"])
+                    self.assertTrue(res["wokeOnToggle"])
+                    self.assertEqual(res["tickAfterFirstOrder"], 200100)
+                    self.assertEqual(res["tickAfterSecondOrder"], 200100)
+                    self.assertEqual(res["waitAfterCityNil"], 400)
+                    self.assertTrue(res["wokeAfterCityArrived"])
+
 
 if __name__ == "__main__":
     unittest.main()

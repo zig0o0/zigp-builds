@@ -720,6 +720,13 @@ try {
             ($cfg3Sub -match '(?m)^FARM_STAGGER_MS=3000$') | Should Be $true
             ($cfg3Sub -match '(?m)^PEER_BOXES=.*Acc_1') | Should Be $true
             ($cfg3Sub -match '(?m)^PEER_BOXES=.*Acc_25') | Should Be $true
+
+            # 3. autofarm.on must be written AFTER autofarm_cfg.txt and autofarm_r1..r4.on (atomic commit barrier for Lua fastWake)
+            $idxOn = [Array]::IndexOf($normTpl.WriteRelPaths, "autofarm.on")
+            $idxCfg = [Array]::IndexOf($normTpl.WriteRelPaths, "autofarm_cfg.txt")
+            $idxR4 = [Array]::IndexOf($normTpl.WriteRelPaths, "autofarm_r4.on")
+            ($idxOn -gt $idxCfg) | Should Be $true
+            ($idxOn -gt $idxR4) | Should Be $true
         }
     }
 
