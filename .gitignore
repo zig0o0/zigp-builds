@@ -1,0 +1,69 @@
+# Heavy Game Binaries, Sandboxed Accounts & Build Artifacts (prevents IDE/Git lag)
+Zigp/Accounts/
+Rise of Kingdoms/
+Rise of Kingdoms Game/
+Rise of Kingdoms Global/
+Rise of Kingdoms VN/
+game_1/
+Zigp/config/shared_bin/
+Installer/
+Zigp/logs/
+Zigp/tools/installers/
+
+# Sensitive Game Save, Session Tokens & Device Fingerprints
+Rise of Kingdoms Global/save/
+Rise of Kingdoms VN/save/
+Rise of Kingdoms VN/*/save/
+Zigp/Accounts/*/save/
+Zigp/Accounts/*/Profile/
+Zigp/config/accounts_meta.json
+**/LoginData
+**/acif.dat
+**/gid.txt
+**/install.json
+**/IDFASave
+**/D_Info_*
+**/playAppUid
+
+# Logs & Runtime Dumps
+*.log
+*.out
+Rise of Kingdoms Global/exception/
+Rise of Kingdoms VN/*/exception/
+skill/output/
+
+# Allow build-essential Global & VN files for full cross-PC rebuilds
+!Rise of Kingdoms Global/
+Rise of Kingdoms Global/*
+!Rise of Kingdoms Global/version_map.txt
+!Rise of Kingdoms Global/MASS_Data/
+Rise of Kingdoms Global/MASS_Data/*
+!Rise of Kingdoms Global/MASS_Data/Plugins/
+!Rise of Kingdoms Global/MASS_Data/Plugins/x86_64/
+!Rise of Kingdoms Global/MASS_Data/Plugins/x86_64/EngineDll.dll
+!Rise of Kingdoms Global/MASS_Data/StreamingAssets/
+!Rise of Kingdoms Global/MASS_Data/StreamingAssets/ls.dat.bak
+
+!Rise of Kingdoms VN/
+Rise of Kingdoms VN/*
+!Rise of Kingdoms VN/Rise of Kingdoms Game/
+Rise of Kingdoms VN/Rise of Kingdoms Game/*
+!Rise of Kingdoms VN/Rise of Kingdoms Game/version_map.txt
+!Rise of Kingdoms VN/Rise of Kingdoms Game/MASS_Data/
+Rise of Kingdoms VN/Rise of Kingdoms Game/MASS_Data/*
+!Rise of Kingdoms VN/Rise of Kingdoms Game/MASS_Data/Plugins/
+!Rise of Kingdoms VN/Rise of Kingdoms Game/MASS_Data/Plugins/x86_64/
+!Rise of Kingdoms VN/Rise of Kingdoms Game/MASS_Data/Plugins/x86_64/EngineDll.dll
+!Rise of Kingdoms VN/Rise of Kingdoms Game/MASS_Data/StreamingAssets/
+!Rise of Kingdoms VN/Rise of Kingdoms Game/MASS_Data/StreamingAssets/ls.dat.bak
+
+# Never commit secrets or personal runtime configs
+Zigp/config/update_config.json
+Zigp/config/proxy_pool.txt
+Zigp/config/RoK_PerBox_Proxies.ppx
+Zigp/config/orders_history.json
+Zigp/tools/proxifyre/app-config.json
+Zigp/tools/socks_bridge/http_bridges.txt
+__pycache__/
+.pytest_cache/
+.ruff_cache/

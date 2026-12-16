@@ -1,0 +1,829 @@
+import ctypes
+import json
+import os
+import shutil
+import sys
+import tempfile
+import unittest
+import zipfile
+
+TESTS_DIR = os.path.dirname(os.path.abspath(__file__))
+BUILD_DIR = os.path.dirname(TESTS_DIR)
+if BUILD_DIR not in sys.path:
+    sys.path.insert(0, BUILD_DIR)
+
+from lua_patches import core_codec, p01_net_and_world  # noqa: E402
+
+EDITIONS = ("global", "vn")
+_COMPILED_RSS = {}
+_COMPILED_WMH = {}
+
+
+def _bind_engine_dll(dll_path):
+    dll = ctypes.WinDLL(dll_path)
+    dll.luaL_newstate.restype = ctypes.c_void_p
+    dll.luaL_openlibs.argtypes = [ctypes.c_void_p]
+    dll.luaL_loadbuffer.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_char_p,
+        ctypes.c_size_t,
+        ctypes.c_char_p,
+    ]
+    dll.luaL_loadbuffer.restype = ctypes.c_int
+    dll.lua_pcall.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int]
+    dll.lua_pcall.restype = ctypes.c_int
+    dll.lua_tolstring.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.POINTER(ctypes.c_size_t),
+    ]
+    dll.lua_tolstring.restype = ctypes.c_char_p
+    dll.lua_close.argtypes = [ctypes.c_void_p]
+    return dll
+
+
+def _lua_err(dll, L):
+    sz = ctypes.c_size_t(0)
+    raw = dll.lua_tolstring(L, -1, ctypes.byref(sz))
+    return raw.decode("utf-8", errors="replace") if raw else "<unknown lua error>"
+
+
+def _exec_lua(dll, L, code_str, name="@test_autofarm.lua"):
+    b = code_str.encode("utf-8")
+    rc = dll.luaL_loadbuffer(L, b, len(b), name.encode("utf-8"))
+    if rc != 0:
+        raise AssertionError(f"luaL_loadbuffer failed ({rc}) for {name}: {_lua_err(dll, L)}")
+    rc = dll.lua_pcall(L, 0, 1, 0)
+    if rc != 0:
+        raise AssertionError(f"lua_pcall failed ({rc}) for {name}: {_lua_err(dll, L)}")
+    sz = ctypes.c_size_t(0)
+    raw = dll.lua_tolstring(L, -1, ctypes.byref(sz))
+    if not raw:
+        return None
+    return ctypes.string_at(raw, sz.value).decode("utf-8", errors="replace")
+
+
+def _load_compiled_ls(dll, L, dec_bytes, mod_name):
+    rc = dll.luaL_loadbuffer(L, dec_bytes, len(dec_bytes), mod_name.encode("ascii"))
+    if rc != 0:
+        raise AssertionError(f"{mod_name} luaL_loadbuffer failed ({rc}): {_lua_err(dll, L)}")
+    rc = dll.lua_pcall(L, 0, 0, 0)
+    if rc != 0:
+        raise AssertionError(f"{mod_name} lua_pcall failed ({rc}): {_lua_err(dll, L)}")
+
+
+def setUpModule():
+    for ed in EDITIONS:
+        paths = core_codec.get_edition_paths(ed)
+        bak_path = paths["ls_dat_bak"]
+        engine_dll = paths["engine_dll"]
+        if not os.path.exists(bak_path) or not os.path.exists(engine_dll):
+            raise unittest.SkipTest(f"Missing edition assets for {ed}: {bak_path}")
+        core_codec.set_active_engine_dll(engine_dll)
+        with zipfile.ZipFile(bak_path, "r") as z:
+            raw_net = z.read("NetMessageMgr.ls")
+            raw_fog = z.read("FogMgr.ls")
+            raw_wmh = z.read("WorldMapHandler.ls")
+            raw_wm = z.read("WorldMgr.ls")
+            raw_rss = z.read("RssSearchHandler.ls")
+        _, _, patched_wmh, _, patched_rss = p01_net_and_world.build_net_and_world_patches(
+            raw_net, raw_fog, raw_wmh, raw_wm, raw_rss
+        )
+        dec_rss = core_codec.crypt_ls(patched_rss, "RssSearchHandler.ls", encrypt=False)
+        dec_wmh = core_codec.crypt_ls(patched_wmh, "WorldMapHandler.ls", encrypt=False)
+        _COMPILED_RSS[ed] = (engine_dll, dec_rss)
+        _COMPILED_WMH[ed] = dec_wmh
+
+
+HARNESS_LUA = r"""
+local function __esc(s)
+    return (tostring(s):gsub('\\', '\\\\'):gsub('"', '\\"'):gsub('\n', '\\n'):gsub('\r', '\\r'))
+end
+function __to_json(v)
+    local tv = type(v)
+    if tv == "nil" then return "null" end
+    if tv == "boolean" then return v and "true" or "false" end
+    if tv == "number" then return tostring(v) end
+    if tv == "string" then return '"' .. __esc(v) .. '"' end
+    if tv == "table" then
+        local isArr = true
+        local maxI = 0
+        local cnt = 0
+        for k, _ in pairs(v) do
+            cnt = cnt + 1
+            if type(k) ~= "number" or k < 1 or math.floor(k) ~= k then
+                isArr = false
+                break
+            end
+            if k > maxI then maxI = k end
+        end
+        if isArr and cnt == maxI then
+            local parts = {}
+            for i = 1, maxI do
+                parts[i] = __to_json(v[i])
+            end
+            return "[" .. table.concat(parts, ",") .. "]"
+        else
+            local parts = {}
+            for k, val in pairs(v) do
+                parts[#parts + 1] = '"' .. __esc(k) .. '":' .. __to_json(val)
+            end
+            return "{" .. table.concat(parts, ",") .. "}"
+        end
+    end
+    return "null"
+end
+
+_SIM = {
+    nowMs = 100000,
+    cacheDir = __CACHE_DIR__,
+    cityId = 900001,
+    cityPos = { x = 500, y = 500 },
+    maxMarches = 2,
+    nodesByCharId = {},
+    allChars = {},
+    myTroops = {},
+    searchPoints = {},
+    dispatches = {},
+    viewSyncs = {},
+    onUpdateView = nil,
+}
+
+const_pb = { Food = 1, Wood = 2, Stone = 3, Coin = 4, Gem = 5, SiegeWorkshop = 14 }
+message_pb = { City = 1, Rss = 2, Square = 3 }
+error_pb = { OK = 1 }
+api_module = { ApiSearchRssReq = 101, ApiSearchNPCReq = 102, ApiDispatchTroopReq = 103 }
+AsBattleFieldData = { SightType = { OccupiedRss = 77 } }
+
+GameTimer = {
+    ServerTime = function(self) return _SIM.nowMs end,
+}
+GameLoadingMgr = { isLogicLoadingPhaseEnd = true }
+TutorialMgr = { IsInFTE = function() return false end }
+NetMessageMgr = { HasRequest = function() return false end }
+MapData = { tick = 10 }
+eng = {
+    GetCachePath = function() return _SIM.cacheDir end,
+}
+Utils = {
+    FileExists = function(self, path)
+        local f = io.open(path, "r")
+        if f then f:close(); return true end
+        return false
+    end,
+}
+
+UserHandler = {
+    GetPlayerId = function() return 9001 end,
+    GetAllianceId = function() return 55 end,
+    GetPower = function() return 100000 end,
+    GetCenterLevel = function() return 15 end,
+    GetCivilization = function() return 1 end,
+    GetServerId = function() return 4000 end,
+    GetPlayerName = function() return "Tester" end,
+    GetAllianceName = function() return "TestAlly" end,
+}
+CityBuildRssHandler = {
+    GetUserRss = function() return 500000 end,
+}
+HeroHandler = {
+    Heros = {
+        { Id = 15 },
+        { Id = 38 },
+    },
+    IsHeroLocked = function() return false end,
+    IsHeroInHome = function(self, hid)
+        for _, t in pairs(_SIM.myTroops) do
+            if type(t.troop) == "table" and type(t.troop.heros) == "table" and t.troop.heros[1] and t.troop.heros[1].heroId == hid then
+                return false
+            end
+        end
+        return true
+    end,
+    GetAllSendHeros = function() return {} end,
+    GetHeroLeadershipWithVice = function() return 50000 end,
+}
+TrainingHandler = {
+    GetAllUnit = function()
+        return { { unitId = 401, unitCount = 40000 } }
+    end,
+    GetUnitData = function() return { BuildingType = 14, Type = 4, Tier = 1 } end,
+    GetUnitLoad = function() return 20 end,
+}
+
+WorldMapData = {
+    MyChars = { TroopCount = 0 },
+    chars = _SIM.allChars,
+}
+
+WorldMapHandler = {
+    MoveState = { Idle = 0, Move = 1 },
+    GetMyCityId = function() return _SIM.cityId end,
+    GetChar = function(self, cid)
+        if cid == _SIM.cityId then
+            return { id = _SIM.cityId, charType = message_pb.City, pos = _SIM.cityPos, city = {} }
+        end
+        return _SIM.nodesByCharId[cid] or _SIM.allChars[cid]
+    end,
+    GetAllChar = function(self)
+        return _SIM.allChars
+    end,
+    GetAllTroopIdList = function(self)
+        return {}
+    end,
+    GetMyTroops = function(self)
+        return _SIM.myTroops
+    end,
+    GetTroopLimit = function(self)
+        return _SIM.maxMarches
+    end,
+    CanCollectRss = function(self, rt)
+        return true
+    end,
+    GetRssLoadRatio = function() return 1.0 end,
+    SetStayAfterBattle = function() end,
+}
+
+WorldMgr = {
+    UpdateViewReq = function(self, x, y, lv, force)
+        _SIM.viewSyncs[#_SIM.viewSyncs + 1] = { x = x, y = y, lv = lv, force = force }
+        if type(_SIM.onUpdateView) == "function" then
+            _SIM.onUpdateView(x, y, lv, force)
+        end
+    end,
+    DispatchTroopReq = function(self, heros, units, tag, dstPos, targetCharId, stay)
+        local hid = heros and heros[1] or 0
+        _SIM.dispatches[#_SIM.dispatches + 1] = {
+            heroId = hid,
+            charId = targetCharId,
+            dstX = dstPos and dstPos.x or 0,
+            dstY = dstPos and dstPos.y or 0,
+        }
+        table.insert(_SIM.myTroops, {
+            charId = targetCharId,
+            target = { charId = targetCharId },
+            troop = { troopId = #_SIM.myTroops + 1, heros = { { heroId = hid } } },
+        })
+        if RssSearchHandler and RssSearchHandler.OnAutoFarmDispatchAck then
+            RssSearchHandler:OnAutoFarmDispatchAck(1)
+        end
+    end,
+}
+
+RssSearchData = {
+    MaxLv = { [1] = 2, [2] = 1, [3] = 1, [4] = 1 },
+    LocalData = {},
+}
+RssSearchHandler = {
+    GetKey = function(self, rssType, lv)
+        return "key_" .. tostring(rssType) .. "_" .. tostring(lv) .. "_0"
+    end,
+}
+
+function __add_node(charId, rssType, lv, x, y, remain, extraObj, skipMapChar)
+    local pt = { CharId = charId, X = x, Y = y, RssInfo = { Remain = remain, Level = lv } }
+    local key = RssSearchHandler:GetKey(rssType, lv)
+    if not _SIM.searchPoints[key] then _SIM.searchPoints[key] = {} end
+    table.insert(_SIM.searchPoints[key], pt)
+    if not skipMapChar then
+        local obj = {
+            id = charId,
+            charType = message_pb.Rss,
+            pos = { x = x, y = y },
+            playerId = 0,
+            rss = {
+                resType = rssType,
+                level = lv,
+                remain = remain,
+                playerId = 0,
+                player_name = "",
+                rss_troops = {},
+                isFighting = false,
+                speed = 0,
+                end_time = 0,
+            },
+        }
+        if type(extraObj) == "table" then
+            for k, v in pairs(extraObj) do
+                if k == "rss" and type(v) == "table" then
+                    for rk, rv in pairs(v) do obj.rss[rk] = rv end
+                else
+                    obj[k] = v
+                end
+            end
+        end
+        _SIM.nodesByCharId[charId] = obj
+        _SIM.allChars[charId] = obj
+    end
+    return pt
+end
+
+function __run_ticks(n, stepMs)
+    stepMs = stepMs or 3000
+    for _ = 1, n do
+        _SIM.nowMs = _SIM.nowMs + stepMs
+        RssSearchHandler:AutoFarmTick()
+        if _SIM.pendingSearch then
+            local s = _SIM.pendingSearch
+            _SIM.pendingSearch = nil
+            local key = RssSearchHandler:GetKey(s.rssType, s.lv)
+            RssSearchData.LocalData[key] = {
+                Tick = MapData.tick,
+                Points = _SIM.searchPoints[key] or {},
+            }
+            RssSearchHandler:HandleAutoFarmSearchResult(s.rssType, s.lv, key)
+        end
+    end
+end
+"""
+
+
+def _run_scenario(edition, scenario_lua):
+    engine_dll, dec_rss = _COMPILED_RSS[edition]
+    dll = _bind_engine_dll(engine_dll)
+    tmp_dir = tempfile.mkdtemp(prefix="autofarm_contested_")
+    try:
+        cache_dir = tmp_dir.replace("\\", "/") + "/"
+        with open(os.path.join(tmp_dir, "autofarm.on"), "w", encoding="utf-8") as f:
+            f.write("1")
+        with open(os.path.join(tmp_dir, "autofarm_r1.on"), "w", encoding="utf-8") as f:
+            f.write("1")
+        with open(os.path.join(tmp_dir, "autofarm_cfg.txt"), "w", encoding="utf-8") as f:
+            f.write("MAX_KM=50\nMIN_RSS=100\n")
+
+        L = dll.luaL_newstate()
+        try:
+            dll.luaL_openlibs(L)
+            harness = HARNESS_LUA.replace("__CACHE_DIR__", json.dumps(cache_dir))
+            _exec_lua(dll, L, harness, "@harness.lua")
+            _load_compiled_ls(dll, L, dec_rss, "RssSearchHandler.ls")
+            # Hook Search so it records pendingSearch cleanly in VM
+            _exec_lua(
+                dll,
+                L,
+                r"""
+                RssSearchHandler.Search = function(self, rssType, lv)
+                    if rssType == 0 then return self:AutoFarmTick() end
+                    _SIM.pendingSearch = { rssType = rssType, lv = lv }
+                end
+                """,
+                "@hook_search.lua",
+            )
+            raw_json = _exec_lua(dll, L, scenario_lua + "\nreturn __to_json(__RESULT)", "@scenario.lua")
+            return json.loads(raw_json)
+        finally:
+            dll.lua_close(L)
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+class TestAutoFarmContestedNodes(unittest.TestCase):
+    def test_real_rok_rss_occupied_fields_rejected(self):
+        """Real RoK _BuildRss fields (rss.playerId, rss.rss_troops, player_name, isFighting, speed, end_time, captain, troopCount, OccupiedRss) must all be rejected."""
+        scen = r"""
+        local ptPlayer   = __add_node(101, 1, 2, 520, 500, 100000, { rss = { playerId = 77777 } })
+        local ptTroops   = __add_node(102, 1, 2, 520, 500, 100000, { rss = { rss_troops = { { troop = { troopId = 55 } } } } })
+        local ptName     = __add_node(103, 1, 2, 520, 500, 100000, { rss = { player_name = "EnemyKing" } })
+        local ptFight    = __add_node(104, 1, 2, 520, 500, 100000, { rss = { isFighting = true } })
+        local ptSpeed    = __add_node(105, 1, 2, 520, 500, 100000, { rss = { speed = 42.5 } })
+        local ptEndTime  = __add_node(106, 1, 2, 520, 500, 100000, { rss = { end_time = 9999999 } })
+        local ptCaptain  = __add_node(107, 1, 2, 520, 500, 100000, { rss = { captain = { id = 1 } } })
+        local ptTrCount  = __add_node(108, 1, 2, 520, 500, 100000, { troopCount = 1 })
+        local ptSimple   = __add_node(109, 1, 2, 520, 500, 100000, { sightType = AsBattleFieldData.SightType.OccupiedRss })
+        local ptClean    = __add_node(110, 1, 2, 540, 500, 100000)
+
+        local picked = RssSearchHandler:SelectBestAutoFarmPoint(
+            { ptPlayer, ptTroops, ptName, ptFight, ptSpeed, ptEndTime, ptCaptain, ptTrCount, ptSimple, ptClean },
+            2, 1
+        )
+        local onlyOccupied = RssSearchHandler:SelectBestAutoFarmPoint(
+            { ptPlayer, ptTroops, ptName, ptFight, ptSpeed, ptEndTime, ptCaptain, ptTrCount, ptSimple },
+            2, 1
+        )
+        __RESULT = {
+            pickedCharId = picked and picked.CharId or 0,
+            onlyOccupiedNil = (onlyOccupied == nil),
+        }
+        """
+        for ed in EDITIONS:
+            with self.subTest(edition=ed):
+                res = _run_scenario(ed, scen)
+                self.assertEqual(res["pickedCharId"], 110)
+                self.assertTrue(res["onlyOccupiedNil"])
+
+    def test_incoming_enemy_march_by_moveTarget_and_targetId_skipped(self):
+        """Nodes targeted by ANY player's incoming march (moveTarget.charId or targetId) must be skipped, while idle moveTarget=0 does not false-positive."""
+        scen = r"""
+        local ptEnemyTarget = __add_node(201, 1, 2, 520, 500, 120000)
+        local ptEnemyTgtId  = __add_node(202, 1, 2, 525, 500, 120000)
+        local ptClean       = __add_node(203, 1, 2, 550, 500, 120000)
+
+        -- Enemy troop marching to node 201 via moveTarget.charId
+        _SIM.allChars[8001] = {
+            id = 8001,
+            charType = message_pb.Square,
+            playerId = 88888,
+            moveState = WorldMapHandler.MoveState.Move,
+            moveId = 11,
+            moveTarget = { charId = 201, playerId = 0, allianceId = 0 },
+            troop = { troopId = 8001 },
+        }
+        -- Another enemy troop targeting node 202 via targetId
+        _SIM.allChars[8002] = {
+            id = 8002,
+            charType = message_pb.Square,
+            playerId = 99999,
+            targetId = 202,
+            troop = { troopId = 8002 },
+        }
+        -- Idle neutral troop with moveTarget.charId = 0 (must NOT block 203!)
+        _SIM.allChars[8003] = {
+            id = 8003,
+            charType = message_pb.Square,
+            playerId = 77777,
+            moveState = WorldMapHandler.MoveState.Idle,
+            moveId = 0,
+            moveTarget = { charId = 0, playerId = 0, allianceId = 0 },
+            pos = { x = 700, y = 700 },
+            troop = { troopId = 8003 },
+        }
+
+        __run_ticks(10)
+        __RESULT = { dispatches = _SIM.dispatches }
+        """
+        for ed in EDITIONS:
+            with self.subTest(edition=ed):
+                res = _run_scenario(ed, scen)
+                self.assertEqual(len(res["dispatches"]), 1)
+                self.assertEqual(res["dispatches"][0]["charId"], 203)
+
+    def test_incoming_enemy_march_by_path_and_stationary_camper(self):
+        """Enemy marches identified ONLY by path destination ({X,Y} array or {x,y} table) or stationary camper on node must be skipped; troops walking AWAY must not false-positive."""
+        scen = r"""
+        local ptPathArr  = __add_node(301, 1, 2, 520, 500, 120000)
+        local ptPathTbl  = __add_node(302, 1, 2, 530, 500, 120000)
+        local ptCamper   = __add_node(303, 1, 2, 540, 500, 120000)
+        local ptWalkAway = __add_node(304, 1, 2, 560, 500, 120000)
+
+        -- Moving enemy with array path { {X, Y}, ... } ending at (520, 500)
+        _SIM.allChars[8101] = {
+            id = 8101,
+            charType = message_pb.Square,
+            playerId = 88881,
+            moveState = WorldMapHandler.MoveState.Move,
+            moveId = 51,
+            path = { { 650, 650 }, { 520, 500 } },
+            troop = { troopId = 8101 },
+        }
+        -- Moving enemy with table path { {x=..., y=...} } ending within 0.5 km of (530, 500)
+        _SIM.allChars[8102] = {
+            id = 8102,
+            charType = message_pb.Square,
+            playerId = 88882,
+            moveState = WorldMapHandler.MoveState.Move,
+            moveId = 52,
+            path = { { x = 650, y = 650 }, { x = 532, y = 502 } },
+            troop = { troopId = 8102 },
+        }
+        -- Stationary enemy camping right on (540, 500)
+        _SIM.allChars[8103] = {
+            id = 8103,
+            charType = message_pb.Square,
+            playerId = 88883,
+            moveState = WorldMapHandler.MoveState.Idle,
+            pos = { x = 540, y = 500 },
+            troop = { troopId = 8103 },
+        }
+        -- Troop walking AWAY from (560, 500) towards (900, 900) -> MUST NOT block 304!
+        _SIM.allChars[8104] = {
+            id = 8104,
+            charType = message_pb.Square,
+            playerId = 88884,
+            moveState = WorldMapHandler.MoveState.Move,
+            moveId = 54,
+            path = { { 560, 500 }, { 900, 900 } },
+            troop = { troopId = 8104 },
+        }
+        -- City right near (560, 500) -> MUST NOT block 304!
+        _SIM.allChars[8105] = {
+            id = 8105,
+            charType = message_pb.City,
+            playerId = 88885,
+            pos = { x = 560, y = 500 },
+            city = {},
+        }
+
+        local picked = RssSearchHandler:SelectBestAutoFarmPoint(
+            { ptPathArr, ptPathTbl, ptCamper, ptWalkAway },
+            2, 1
+        )
+        __RESULT = { pickedCharId = picked and picked.CharId or 0 }
+        """
+        for ed in EDITIONS:
+            with self.subTest(edition=ed):
+                res = _run_scenario(ed, scen)
+                self.assertEqual(res["pickedCharId"], 304)
+
+    def test_mid_sweep_race_aborted_at_predispatch(self):
+        """If an enemy starts marching to our winner node AFTER selection but BEFORE dispatch, pre-dispatch re-validation must abort and blacklist it."""
+        scen = r"""
+        __add_node(401, 1, 1, 520, 500, 120000)
+        __add_node(402, 1, 2, 560, 500, 120000)
+
+        -- Tick 1: starts sweep at Lv 1 (picks 401 as _farmSweepBest)
+        _SIM.nowMs = _SIM.nowMs + 3000
+        RssSearchHandler:AutoFarmTick()
+        local s1 = _SIM.pendingSearch
+        _SIM.pendingSearch = nil
+        local k1 = RssSearchHandler:GetKey(s1.rssType, s1.lv)
+        RssSearchData.LocalData[k1] = { Tick = MapData.tick, Points = _SIM.searchPoints[k1] or {} }
+        RssSearchHandler:HandleAutoFarmSearchResult(s1.rssType, s1.lv, k1)
+
+        -- Enemy starts marching to 401 BEFORE Lv 2 finishes!
+        _SIM.allChars[8201] = {
+            id = 8201,
+            charType = message_pb.Square,
+            playerId = 88888,
+            moveState = WorldMapHandler.MoveState.Move,
+            moveId = 61,
+            moveTarget = { charId = 401 },
+            troop = { troopId = 8201 },
+        }
+
+        -- Tick 2..6: finishes sweep -> pre-dispatch must reject 401, blacklist it, then next sweep dispatches to 402!
+        __run_ticks(12)
+        __RESULT = {
+            dispatches = _SIM.dispatches,
+            bad401 = (tonumber(RssSearchHandler._farmBadNodes and RssSearchHandler._farmBadNodes["401"]) or 0) > _SIM.nowMs,
+        }
+        """
+        for ed in EDITIONS:
+            with self.subTest(edition=ed):
+                res = _run_scenario(ed, scen)
+                self.assertTrue(res["bad401"])
+                self.assertGreaterEqual(len(res["dispatches"]), 1)
+                for d in res["dispatches"]:
+                    self.assertNotEqual(d["charId"], 401)
+                self.assertEqual(res["dispatches"][0]["charId"], 402)
+
+    def test_remote_node_outside_view_syncs_and_rejects_enemy(self):
+        """When winner node is outside current client view (GetChar == nil), AutoFarm must call UpdateViewReq, wait 1 tick, then reject if enemy is found on/marching to it."""
+        scen = r"""
+        -- 501 is closer (530, 500) but NOT yet in client view (skipMapChar = true)
+        -- 502 is farther (580, 500) and already in view & clean
+        __add_node(501, 1, 2, 530, 500, 120000, nil, true)
+        __add_node(502, 1, 2, 580, 500, 120000)
+
+        -- When UpdateViewReq(530, 500) is called, server streams 501 with an enemy gathering inside rss_troops!
+        _SIM.onUpdateView = function(x, y, lv, force)
+            if x == 530 and y == 500 then
+                local loaded = {
+                    id = 501,
+                    charType = message_pb.Rss,
+                    pos = { x = 530, y = 500 },
+                    playerId = 0,
+                    rss = {
+                        resType = 1,
+                        level = 2,
+                        remain = 120000,
+                        playerId = 66666,
+                        player_name = "EnemyScout",
+                        rss_troops = { { troop = { troopId = 909 } } },
+                    },
+                }
+                _SIM.nodesByCharId[501] = loaded
+                _SIM.allChars[501] = loaded
+            end
+        end
+
+        __run_ticks(15, 1000)
+        __RESULT = {
+            viewSyncs = _SIM.viewSyncs,
+            dispatches = _SIM.dispatches,
+        }
+        """
+        for ed in EDITIONS:
+            with self.subTest(edition=ed):
+                res = _run_scenario(ed, scen)
+                self.assertTrue(any(v["x"] == 530 and v["y"] == 500 for v in res["viewSyncs"]))
+                self.assertEqual(len(res["dispatches"]), 1)
+                self.assertEqual(res["dispatches"][0]["charId"], 502)
+
+    def test_remote_node_outside_view_syncs_and_dispatches_when_clean(self):
+        """When winner node is outside current client view and UpdateViewReq reveals it is clean, AutoFarm dispatches to it on the resumed tick."""
+        scen = r"""
+        __add_node(601, 1, 2, 530, 500, 120000, nil, true)
+        _SIM.onUpdateView = function(x, y, lv, force)
+            if x == 530 and y == 500 then
+                local loaded = {
+                    id = 601,
+                    charType = message_pb.Rss,
+                    pos = { x = 530, y = 500 },
+                    playerId = 0,
+                    rss = {
+                        resType = 1,
+                        level = 2,
+                        remain = 120000,
+                        playerId = 0,
+                        player_name = "",
+                        rss_troops = {},
+                    },
+                }
+                _SIM.nodesByCharId[601] = loaded
+                _SIM.allChars[601] = loaded
+            end
+        end
+
+        __run_ticks(10, 1000)
+        __RESULT = {
+            viewSyncs = _SIM.viewSyncs,
+            dispatches = _SIM.dispatches,
+        }
+        """
+        for ed in EDITIONS:
+            with self.subTest(edition=ed):
+                res = _run_scenario(ed, scen)
+                self.assertTrue(any(v["x"] == 530 and v["y"] == 500 for v in res["viewSyncs"]))
+                self.assertEqual(len(res["dispatches"]), 1)
+                self.assertEqual(res["dispatches"][0]["charId"], 601)
+
+    def test_wmh_rss_and_square_move_forced_sync_in_city(self):
+        """WorldMapHandler.ls must force synchronous _BuildCharObj for Rss in HandleWorldMapNtf, HandleRssUpdateNtf, and HandleSquareMoveNtf on both global and vn."""
+        OPNAMES = core_codec.OPNAMES
+        for ed in EDITIONS:
+            with self.subTest(edition=ed):
+                wmh = core_codec.Reader(_COMPILED_WMH[ed]).proto()
+                # 1. HandleWorldMapNtf Rss section must have JMP (not TEST) after isEnableBuildCharAsync
+                p47 = core_codec.find_proto(
+                    wmh,
+                    required_strs=("OnWorldMapViewChange", "Castles", "Caves", "Villages"),
+                    label=f"{ed}:HandleWorldMapNtf",
+                )
+                rss_pcs = [
+                    pc for pc, ins in enumerate(p47["code"])
+                    if OPNAMES[ins & 0x3F] == "GETTABLE"
+                    and ((ins >> 14) & 0x1FF) >= 256
+                    and p47["consts"][((ins >> 14) & 0x1FF) - 256][0] == 4
+                    and p47["consts"][((ins >> 14) & 0x1FF) - 256][1] == "Rss"
+                ]
+                self.assertTrue(rss_pcs)
+                # Find isEnableBuildCharAsync in [rss_pcs[0]..rss_pcs[0]+40] and verify next ins is JMP
+                found_sync = False
+                for pc in range(rss_pcs[0], rss_pcs[0] + 40):
+                    ins = p47["code"][pc]
+                    if OPNAMES[ins & 0x3F] == "GETTABLE":
+                        c = (ins >> 14) & 0x1FF
+                        if c >= 256 and p47["consts"][c - 256][0] == 4 and p47["consts"][c - 256][1] == "isEnableBuildCharAsync":
+                            self.assertEqual(OPNAMES[p47["code"][pc + 1] & 0x3F], "JMP")
+                            found_sync = True
+                self.assertTrue(found_sync, "HandleWorldMapNtf Rss async branch was not forced sync")
+
+                # 2. HandleRssUpdateNtf and HandleSquareMoveNtf must have JMP after isEnableBuildCharAsync
+                for req_strs, lbl in (
+                    (("Rss", "HandleSimpleRssUpdateNtf", "isEnableBuildCharAsync"), "HandleRssUpdateNtf"),
+                    (("Square", "HandleSquareMoveNtf_BuildCharCB", "isEnableBuildCharAsync"), "HandleSquareMoveNtf"),
+                ):
+                    pr = core_codec.find_proto(wmh, required_strs=req_strs, label=f"{ed}:{lbl}")
+                    self.assertEqual(OPNAMES[pr["code"][1] & 0x3F], "JMP", f"{lbl} async branch not forced sync")
+
+    def test_session_charid_kvk_path_and_fighting_with_speed(self):
+        """Session-formatted BuildCharId ('0|99' idle vs '701|99' targeted), KvK ServerToLocalPos array path, and fighting troop with stale speed>0 + empty path."""
+        scen = r"""
+        WorldMapHandler.BuildCharId = function(self, id)
+            return tostring(id) .. "|99"
+        end
+        KingdomGroupMgr = {
+            ServerToLocalPos = function(self, x, y)
+                return x - 1000, y - 1000
+            end,
+        }
+
+        local ptSessionTgt  = __add_node("701|99", 1, 2, 520, 500, 120000)
+        local ptKvkPath     = __add_node("702|99", 1, 2, 530, 500, 120000)
+        local ptFightSpeed  = __add_node("703|99", 1, 2, 540, 500, 120000)
+        local ptClean       = __add_node("704|99", 1, 2, 560, 500, 120000)
+
+        -- Enemy targeting 701|99
+        _SIM.allChars["8701|99"] = {
+            id = "8701|99",
+            charType = message_pb.Square,
+            moveState = WorldMapHandler.MoveState.Move,
+            moveTarget = { charId = "701|99" },
+            troop = { troopId = 8701 },
+        }
+        -- Idle troop with BuildCharId(0) = "0|99" (must NOT pollute or false-positive)
+        _SIM.allChars["8702|99"] = {
+            id = "8702|99",
+            charType = message_pb.Square,
+            moveState = WorldMapHandler.MoveState.Idle,
+            moveTarget = { charId = "0|99" },
+            pos = { x = 800, y = 800 },
+            troop = { troopId = 8702 },
+        }
+        -- KvK enemy moving via ENABLE_CWORLDOBJ array path in SERVER coords (1530, 1500) -> local (530, 500)
+        _SIM.allChars["8703|99"] = {
+            id = "8703|99",
+            charType = message_pb.Square,
+            moveState = WorldMapHandler.MoveState.Move,
+            moveId = 77,
+            path = { { 1700, 1700 }, { 1530, 1500 } },
+            troop = { troopId = 8703 },
+        }
+        -- Fighting enemy on (540, 500) with stale speed > 0 and empty path
+        _SIM.allChars["8704|99"] = {
+            id = "8704|99",
+            charType = message_pb.Square,
+            speed = 12,
+            isFighting = true,
+            path = {},
+            pos = { x = 540, y = 500 },
+            troop = { troopId = 8704 },
+        }
+
+        local contestedCids, _ = RssSearchHandler:CollectContestedFarmTargets()
+        local picked = RssSearchHandler:SelectBestAutoFarmPoint(
+            { ptSessionTgt, ptKvkPath, ptFightSpeed, ptClean },
+            2, 1
+        )
+        __RESULT = {
+            zeroPolluted = (contestedCids["0|99"] == true),
+            pickedCharId = picked and picked.CharId or "",
+        }
+        """
+        for ed in EDITIONS:
+            with self.subTest(edition=ed):
+                res = _run_scenario(ed, scen)
+                self.assertFalse(res["zeroPolluted"])
+                self.assertEqual(res["pickedCharId"], "704|99")
+
+    def test_slow_remote_view_sync_waits_second_tick_and_catches_enemy(self):
+        """If UpdateViewReq response is delayed past the 1st 900ms tick and arrives before the 2nd tick, AutoFarm must still catch the enemy and NOT blindly dispatch."""
+        scen = r"""
+        __add_node(801, 1, 2, 530, 500, 120000, nil, true)
+        __add_node(802, 1, 2, 580, 500, 120000)
+
+        local syncStartMs = nil
+        _SIM.onUpdateView = function(x, y, lv, force)
+            if x == 530 and y == 500 then
+                syncStartMs = _SIM.nowMs
+            end
+        end
+
+        -- Simulate 1500ms server latency: populate 801 as enemy-occupied only after 1200ms
+        for _ = 1, 18 do
+            _SIM.nowMs = _SIM.nowMs + 1000
+            if syncStartMs and (_SIM.nowMs - syncStartMs) >= 1200 and not _SIM.nodesByCharId[801] then
+                local loaded = {
+                    id = 801,
+                    charType = message_pb.Rss,
+                    pos = { x = 530, y = 500 },
+                    rss = { resType = 1, level = 2, remain = 120000, playerId = 55555, player_name = "LateEnemy" },
+                }
+                _SIM.nodesByCharId[801] = loaded
+                _SIM.allChars[801] = loaded
+            end
+            RssSearchHandler:AutoFarmTick()
+            if _SIM.pendingSearch then
+                local s = _SIM.pendingSearch
+                _SIM.pendingSearch = nil
+                local key = RssSearchHandler:GetKey(s.rssType, s.lv)
+                RssSearchData.LocalData[key] = { Tick = MapData.tick, Points = _SIM.searchPoints[key] or {} }
+                RssSearchHandler:HandleAutoFarmSearchResult(s.rssType, s.lv, key)
+            end
+        end
+
+        __RESULT = { dispatches = _SIM.dispatches }
+        """
+        for ed in EDITIONS:
+            with self.subTest(edition=ed):
+                res = _run_scenario(ed, scen)
+                self.assertEqual(len(res["dispatches"]), 1)
+                self.assertEqual(res["dispatches"][0]["charId"], 802)
+
+    def test_alliance_mine_under_attack_skipped_peaceful_allowed(self):
+        """Alliance Mine with isFighting=true must be skipped, while a peaceful Alliance Mine (even with allies) is dispatched."""
+        scen = r"""
+        local f = io.open(_SIM.cacheDir .. "autofarm_alliance.on", "w")
+        f:write("1"); f:close()
+        AllianceBuildHandler = {
+            GetAllianceMineList = function()
+                return {
+                    { charId = 901, allianceId = 55, buildType = 1, isFighting = true, pos = { x = 510, y = 500 }, remain = 500000 },
+                    { charId = 902, allianceId = 55, buildType = 1, isFighting = false, pos = { x = 530, y = 500 }, remain = 500000 },
+                }
+            end,
+            IsAllianceMine = function() return true end,
+            GetResTypeByAllianceMineType = function() return const_pb.Food end,
+        }
+        __run_ticks(3, 3000)
+        __RESULT = { dispatches = _SIM.dispatches }
+        """
+        for ed in EDITIONS:
+            with self.subTest(edition=ed):
+                res = _run_scenario(ed, scen)
+                self.assertEqual(len(res["dispatches"]), 1)
+                self.assertEqual(res["dispatches"][0]["charId"], 902)
+
+
+if __name__ == "__main__":
+    unittest.main()
