@@ -1363,6 +1363,85 @@ class TestAutoFarmContestedNodes(unittest.TestCase):
                 self.assertEqual(res["firstCid"], 8303)
                 self.assertEqual(res["secondDispCnt"], 0)
 
+    def test_real_rok_18unit_tile_perimeter_and_midmarch_auto_recall(self):
+        """Real RoK world coords (1 tile = 18 world units, 2x2 node = 36x36):
+        1. Incoming march whose path ends 25 world units from node center (edge of node) MUST be caught (rSq=1024).
+        2. Mid-march collision guard MUST immediately recall our march via WorldMgr:ReceiveTroopReq when an enemy or closer ally converges on our target node."""
+        scen = r"""
+        _SIM.cityPos = { x = 18600, y = 13600 }
+        local cityObj = WorldMapHandler:GetChar(_SIM.cityId)
+        cityObj.pos = _SIM.cityPos
+        _SIM.maxMarches = 1
+        HeroHandler.Heros = { { Id = 15 } }
+        UserHandler.GetPlayerId = function() return 1001 end
+        UserHandler.GetAllianceId = function() return 500 end
+
+        local recalled = {}
+        WorldMgr.ReceiveTroopReq = function(self, tid)
+            recalled[#recalled + 1] = tid
+        end
+
+        -- Node 9101 at (18683, 13685) has an incoming march whose path ends on its edge (18663, 13670) -> 25 world units away!
+        -- Node 9102 at (18800, 13685) is clean.
+        __add_node(9101, 1, 1, 18683, 13685, 100000)
+        __add_node(9102, 1, 1, 18800, 13685, 100000)
+        _SIM.allChars[99101] = {
+            id = 99101,
+            charType = message_pb.Square,
+            playerId = 2002,
+            allianceId = 500,
+            moveState = WorldMapHandler.MoveState.Move,
+            moveId = 12,
+            pos = { x = 18620, y = 13620 },
+            path = { { 18620, 13620 }, { 18663, 13670 } },
+            troop = { troopId = 99101, playerId = 2002, allianceId = 500 },
+        }
+
+        -- Part 1: Pre-dispatch MUST skip 9101 (edge path 25 units away) and pick clean 9102
+        __run_ticks(4, 3000)
+        local pickedCid = (_SIM.dispatches[1] and _SIM.dispatches[1].charId) or 0
+
+        -- Part 2: Simulate our march (troopId=5001) ALREADY marching toward 9102 at (18620, 13685),
+        -- while a closer ally [k194]xirco31 at (18740, 13685) ALSO converges on 9102!
+        _SIM.myTroops = {
+            [1] = {
+                id = 55001,
+                charType = message_pb.Square,
+                playerId = 1001,
+                allianceId = 500,
+                moveState = WorldMapHandler.MoveState.Move,
+                moveId = 55,
+                pos = { x = 18620, y = 13685 },
+                moveTarget = { charId = 9102 },
+                troop = { troopId = 5001, heros = { { heroId = 15 } } },
+            },
+        }
+        _SIM.allChars[99102] = {
+            id = 99102,
+            charType = message_pb.Square,
+            playerId = 3003,
+            allianceId = 500,
+            moveState = WorldMapHandler.MoveState.Move,
+            moveId = 88,
+            pos = { x = 18740, y = 13685 },
+            path = { { 18740, 13685 }, { 18782, 13675 } },
+            troop = { troopId = 99102, playerId = 3003, allianceId = 500 },
+        }
+        __run_ticks(1, 3000)
+
+        __RESULT = {
+            pickedCid = pickedCid,
+            recalled = recalled,
+            blacklisted9102 = (tonumber(RssSearchHandler._farmBadNodes["9102"]) or 0) > _SIM.nowMs,
+        }
+        """
+        for ed in EDITIONS:
+            with self.subTest(edition=ed):
+                res = _run_scenario(ed, scen)
+                self.assertEqual(res["pickedCid"], 9102)
+                self.assertEqual(res["recalled"], [5001])
+                self.assertTrue(res["blacklisted9102"])
+
 
 if __name__ == "__main__":
     unittest.main()

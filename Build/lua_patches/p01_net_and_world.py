@@ -854,6 +854,11 @@ return function(self)
         return
     end
 
+    -- Mid-march collision guard: recall any of our marching farm troops if another player is already on or converging on the same node
+    if self.CheckMidMarchFarmCollisions then
+        pcall(self.CheckMidMarchFarmCollisions, self, nowMs)
+    end
+
     if TutorialMgr and TutorialMgr.IsInFTE and TutorialMgr:IsInFTE() then
         return
     end
@@ -3416,14 +3421,20 @@ return function(self)
     local function addDestPos(pt, rSqVal)
         local wx, wy = extractXY(pt)
         if wx and wy and (wx ~= 0 or wy ~= 0) then
-            destPoints[#destPoints + 1] = { x = wx, y = wy, rSq = rSqVal or 64 }
+            local effRSq = rSqVal or 64
+            if (wx > 1200 or wy > 1200) and effRSq < 1024 then
+                effRSq = 1024
+            end
+            destPoints[#destPoints + 1] = { x = wx, y = wy, rSq = effRSq }
             if KingdomGroupMgr then
                 if KingdomGroupMgr.ServerToLocalPos then
                     local okL, lx, ly = pcall(KingdomGroupMgr.ServerToLocalPos, KingdomGroupMgr, wx, wy)
                     lx = okL and tonumber(lx) or nil
                     ly = okL and tonumber(ly) or nil
                     if lx and ly and (lx ~= wx or ly ~= wy) then
-                        destPoints[#destPoints + 1] = { x = lx, y = ly, rSq = rSqVal or 64 }
+                        local lRSq = rSqVal or 64
+                        if (lx > 1200 or ly > 1200) and lRSq < 1024 then lRSq = 1024 end
+                        destPoints[#destPoints + 1] = { x = lx, y = ly, rSq = lRSq }
                     end
                 end
                 if KingdomGroupMgr.ServerToLocalPosByServerId and UserHandler and UserHandler.GetServerId then
@@ -3433,7 +3444,9 @@ return function(self)
                         lx2 = okL2 and tonumber(lx2) or nil
                         ly2 = okL2 and tonumber(ly2) or nil
                         if lx2 and ly2 and (lx2 ~= wx or ly2 ~= wy) then
-                            destPoints[#destPoints + 1] = { x = lx2, y = ly2, rSq = rSqVal or 64 }
+                            local l2RSq = rSqVal or 64
+                            if (lx2 > 1200 or ly2 > 1200) and l2RSq < 1024 then l2RSq = 1024 end
+                            destPoints[#destPoints + 1] = { x = lx2, y = ly2, rSq = l2RSq }
                         end
                     end
                 end
@@ -3509,7 +3522,8 @@ return function(self)
                                             local ppx = tonumber(xS)
                                             local ppy = tonumber(yS)
                                             if ppx and ppy and (ppx ~= 0 or ppy ~= 0) then
-                                                destPoints[#destPoints + 1] = { x = ppx, y = ppy, rSq = 36 }
+                                                local peerRSq = (ppx > 1200 or ppy > 1200) and 1024 or 36
+                                                destPoints[#destPoints + 1] = { x = ppx, y = ppy, rSq = peerRSq }
                                             end
                                         end
                                     end
@@ -3560,6 +3574,11 @@ return function(self)
 
         if type(ch.path) == "table" and #ch.path > 0 and (isMoving or #ch.path >= 2) then
             addDestPos(ch.path[#ch.path], 64)
+        elseif ch.id ~= nil and WorldMapHandler and WorldMapHandler.GetCharPath then
+            local okCp, cp = pcall(WorldMapHandler.GetCharPath, WorldMapHandler, ch.id)
+            if okCp and type(cp) == "table" and #cp > 0 and (isMoving or #cp >= 2) then
+                addDestPos(cp[#cp], 64)
+            end
         end
         if ch.troop ~= nil or ch.isFighting == true or (sqTypeConst ~= nil and ch.charType == sqTypeConst) then
             -- Any visible troop (stationary, fighting, or arriving) right on top of a resource node (includes KvK ServerToLocalPos)
@@ -3931,10 +3950,199 @@ return function(self, cacheDir, nowMs)
         end
         f:close()
     end
-    return "claims_synced_ok_even_pad000001"
+    return "claims_synced_ok_even_pad000001_pad000002"
 end
 """, '@RSH_SyncAutoFarmClaimsFile.lua')
     p_rss_sync_claims['src'] = rss_src
+
+    p_rss_midmarch_guard = compile_lua_proto(r"""
+return function(self, nowMs)
+    if not self or not WorldMapHandler or not WorldMapHandler.GetMyTroops or not WorldMgr or not WorldMgr.ReceiveTroopReq then
+        return 0
+    end
+    local curMs = tonumber(nowMs) or (GameTimer and GameTimer.ServerTime and tonumber((GameTimer:ServerTime()))) or 0
+    local myPid = (UserHandler and UserHandler.GetPlayerId and tonumber((UserHandler:GetPlayerId()))) or 0
+    local myAid = (UserHandler and UserHandler.GetAllianceId and tonumber((UserHandler:GetAllianceId()))) or 0
+    local rssTypeConst = (message_pb and message_pb.Rss) or (const_pb and const_pb.Rss) or nil
+    local cityTypeConst = (message_pb and message_pb.City) or (const_pb and const_pb.City) or nil
+    local moveStateConst = (WorldMapHandler and type(WorldMapHandler.MoveState) == "table" and WorldMapHandler.MoveState.Move) or nil
+    local idleState = (WorldMapHandler and type(WorldMapHandler.MoveState) == "table" and WorldMapHandler.MoveState.Idle) or nil
+    if type(self._farmRecallCooldown) ~= "table" then self._farmRecallCooldown = {} end
+
+    local function extractXY(pt)
+        local tp = type(pt)
+        if tp == "table" then
+            return tonumber(pt.x or pt.X or pt[1]), tonumber(pt.y or pt.Y or pt[2])
+        elseif tp == "userdata" then
+            local ok1, wx1, wy1 = pcall(function() return pt.x, pt.y end)
+            if ok1 and tonumber(wx1) and tonumber(wy1) then return tonumber(wx1), tonumber(wy1) end
+            local ok2, wx2, wy2 = pcall(function() return pt.X, pt.Y end)
+            if ok2 and tonumber(wx2) and tonumber(wy2) then return tonumber(wx2), tonumber(wy2) end
+        end
+        return nil, nil
+    end
+
+    local okM, myTroops = pcall(WorldMapHandler.GetMyTroops, WorldMapHandler)
+    if not okM or type(myTroops) ~= "table" then return 0 end
+
+    local myCharIds = {}
+    local myMoving = {}
+    for _, v in pairs(myTroops) do
+        if type(v) == "table" and not v.isFakeTroop then
+            if v.id ~= nil then myCharIds[tostring(v.id)] = true end
+            local tr = v.troop
+            local tid = (type(tr) == "table" and tr.troopId) or nil
+            local ms = v.moveState
+            local isMoving = ((tonumber(v.moveId) or 0) > 0)
+                or (moveStateConst ~= nil and ms ~= nil and ms == moveStateConst)
+                or (idleState ~= nil and ms ~= nil and ms ~= idleState)
+                or (ms == 1)
+                or ((tonumber(v.speed) or 0) > 0)
+            local mt = type(v.moveTarget) == "table" and v.moveTarget.charId or nil
+            local mtStr = (mt ~= nil) and tostring(mt) or ""
+            if tid and isMoving and mtStr ~= "" and mtStr ~= "0" and mtStr ~= "0.0" and not string.match(mtStr, "^0+%.?0*[|_]") then
+                local nodeObj = WorldMapHandler.GetChar and WorldMapHandler:GetChar(mt) or nil
+                local isRssTarget = (type(nodeObj) == "table" and (nodeObj.rss ~= nil or (rssTypeConst ~= nil and nodeObj.charType == rssTypeConst)))
+                if (not isRssTarget) and type(self._farmClaimedNodes) == "table" and self._farmClaimedNodes[mtStr] ~= nil then
+                    isRssTarget = true
+                end
+                if isRssTarget and ((tonumber(self._farmRecallCooldown[tid]) or 0) <= curMs) then
+                    local nx, ny = nil, nil
+                    if type(nodeObj) == "table" then
+                        nx, ny = extractXY(nodeObj.pos)
+                    end
+                    if (not nx or not ny) and type(self._farmClaimedNodes) == "table" and type(self._farmClaimedNodes[mtStr]) == "table" then
+                        nx = tonumber(self._farmClaimedNodes[mtStr].x)
+                        ny = tonumber(self._farmClaimedNodes[mtStr].y)
+                    end
+                    local mx, my = extractXY(v.pos)
+                    myMoving[#myMoving + 1] = {
+                        ch = v,
+                        troopId = tid,
+                        targetCid = mt,
+                        targetCidStr = mtStr,
+                        nodeObj = nodeObj,
+                        nx = nx,
+                        ny = ny,
+                        mx = mx,
+                        my = my,
+                    }
+                end
+            end
+        end
+    end
+    if #myMoving == 0 then return 0 end
+
+    local allChars = nil
+    if WorldMapHandler.GetAllChar then
+        local okA, ac = pcall(WorldMapHandler.GetAllChar, WorldMapHandler)
+        if okA and type(ac) == "table" then allChars = ac end
+    end
+
+    local recalled = 0
+    for i = 1, #myMoving do
+        local m = myMoving[i]
+        local shouldRecall = false
+        local reason = ""
+
+        -- 1. Target node already occupied by another player!
+        if type(m.nodeObj) == "table" then
+            local rss = type(m.nodeObj.rss) == "table" and m.nodeObj.rss or nil
+            local occPid = (rss and tonumber(rss.playerId)) or tonumber(m.nodeObj.playerId) or 0
+            if occPid > 0 and (myPid <= 0 or occPid ~= myPid) then
+                shouldRecall = true
+                reason = "OCCUPIED"
+            elseif rss and type(rss.rss_troops) == "table" then
+                for _, rt in pairs(rss.rss_troops) do
+                    if type(rt) == "table" then
+                        local rPid = tonumber(rt.playerId or rt.PlayerId) or 0
+                        if rPid > 0 and (myPid <= 0 or rPid ~= myPid) then
+                            shouldRecall = true
+                            reason = "OCCUPIED_TROOP"
+                            break
+                        end
+                    end
+                end
+            end
+        end
+
+        -- 2. Another player's march is converging on the same node!
+        if (not shouldRecall) and type(allChars) == "table" then
+            local rSqLim = (m.nx and m.ny and (m.nx > 1200 or m.ny > 1200)) and 1024 or 64
+            local myDistSq = (m.mx and m.my and m.nx and m.ny) and ((m.mx - m.nx) * (m.mx - m.nx) + (m.my - m.ny) * (m.my - m.ny)) or nil
+            for _, other in pairs(allChars) do
+                if type(other) == "table" and not other.isFakeTroop and other ~= m.ch then
+                    local oIdStr = (other.id ~= nil) and tostring(other.id) or ""
+                    local isOwn = (oIdStr ~= "" and myCharIds[oIdStr] == true)
+                    local oPid = tonumber(other.playerId or (type(other.troop) == "table" and other.troop.playerId)) or 0
+                    if (not isOwn) and (myPid <= 0 or oPid <= 0 or oPid ~= myPid)
+                        and other.rss == nil and (rssTypeConst == nil or other.charType ~= rssTypeConst)
+                        and other.city == nil and (cityTypeConst == nil or other.charType ~= cityTypeConst) then
+                        local sameTarget = false
+                        local omt = type(other.moveTarget) == "table" and other.moveTarget.charId or nil
+                        if omt ~= nil and tostring(omt) == m.targetCidStr then
+                            sameTarget = true
+                        end
+                        if (not sameTarget) and m.nx and m.ny then
+                            local opath = other.path
+                            if (type(opath) ~= "table" or #opath == 0) and other.id ~= nil and WorldMapHandler.GetCharPath then
+                                local okCp, cp = pcall(WorldMapHandler.GetCharPath, WorldMapHandler, other.id)
+                                if okCp and type(cp) == "table" then opath = cp end
+                            end
+                            if type(opath) == "table" and #opath > 0 then
+                                local dx2, dy2 = extractXY(opath[#opath])
+                                if dx2 and dy2 then
+                                    local dSq = (dx2 - m.nx) * (dx2 - m.nx) + (dy2 - m.ny) * (dy2 - m.ny)
+                                    if dSq <= rSqLim then sameTarget = true end
+                                end
+                            end
+                        end
+                        if sameTarget then
+                            local oAid = tonumber(other.allianceId or (type(other.troop) == "table" and other.troop.allianceId)) or 0
+                            local isEnemy = (myAid <= 0) or (oAid <= 0) or (oAid ~= myAid)
+                            if isEnemy then
+                                shouldRecall = true
+                                reason = "ENEMY_CONVERGE"
+                                break
+                            else
+                                local ox, oy = extractXY(other.pos)
+                                local oDistSq = (ox and oy and m.nx and m.ny) and ((ox - m.nx) * (ox - m.nx) + (oy - m.ny) * (oy - m.ny)) or nil
+                                if (myDistSq ~= nil and oDistSq ~= nil and myDistSq > oDistSq)
+                                    or (myDistSq ~= nil and oDistSq ~= nil and myDistSq == oDistSq and myPid > oPid)
+                                    or (myDistSq == nil) then
+                                    shouldRecall = true
+                                    reason = "ALLY_CLOSER"
+                                    break
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+
+        if shouldRecall then
+            self._farmRecallCooldown[m.troopId] = curMs + 10000
+            if type(self._farmBadNodes) ~= "table" then self._farmBadNodes = {} end
+            self._farmBadNodes[m.targetCidStr] = curMs + 300000
+            if type(self._farmClaimedNodes) == "table" then
+                self._farmClaimedNodes[m.targetCidStr] = nil
+            end
+            pcall(WorldMgr.ReceiveTroopReq, WorldMgr, m.troopId)
+            if self.SyncAutoFarmClaimsFile then
+                local cDirR = (eng and eng.GetCachePath and eng.GetCachePath()) or nil
+                pcall(self.SyncAutoFarmClaimsFile, self, cDirR, curMs)
+            end
+            if GameServerLog then
+                GameServerLog("AutoFogFarm", "RECALL_" .. reason, tostring(m.troopId), m.targetCidStr)
+            end
+            recalled = recalled + 1
+        end
+    end
+    return recalled
+end
+""", '@RSH_CheckMidMarchFarmCollisions.lua')
+    p_rss_midmarch_guard['src'] = rss_src
 
     rss_idx_isgath  = len(rss_top['protos']); rss_top['protos'].append(p_rss_isgath)
     rss_idx_ack     = len(rss_top['protos']); rss_top['protos'].append(p_rss_ack)
@@ -3949,6 +4157,7 @@ end
     rss_idx_iscont  = len(rss_top['protos']); rss_top['protos'].append(p_rss_is_contested)
     rss_idx_calcu   = len(rss_top['protos']); rss_top['protos'].append(p_rss_calc_units)
     rss_idx_sclaim  = len(rss_top['protos']); rss_top['protos'].append(p_rss_sync_claims)
+    rss_idx_midgrd  = len(rss_top['protos']); rss_top['protos'].append(p_rss_midmarch_guard)
 
     k_rss_self    = add_const(rss_top, 'RssSearchHandler')
     k_rss_isgath  = add_const(rss_top, 'IsGatheringHero')
@@ -3964,6 +4173,7 @@ end
     k_rss_iscont  = add_const(rss_top, 'IsFarmNodeContested')
     k_rss_calcu   = add_const(rss_top, 'CalcAutoFarmUnits')
     k_rss_sclaim  = add_const(rss_top, 'SyncAutoFarmClaimsFile')
+    k_rss_midgrd  = add_const(rss_top, 'CheckMidMarchFarmCollisions')
 
     rss_base_code  = rss_top['code'][:-1]
     rss_base_lines = rss_top['lines'][:-1]
@@ -4008,6 +4218,9 @@ end
         ABC('SETTABLE',  1, 2, 3),
         ABx('LOADK',     2, k_rss_sclaim),
         ABx('CLOSURE',   3, rss_idx_sclaim),
+        ABC('SETTABLE',  1, 2, 3),
+        ABx('LOADK',     2, k_rss_midgrd),
+        ABx('CLOSURE',   3, rss_idx_midgrd),
         ABC('SETTABLE',  1, 2, 3),
         ABC('RETURN',    0, 1, 0),
     ]
