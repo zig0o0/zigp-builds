@@ -688,6 +688,41 @@ try {
         }
     }
 
+    Describe "AutoFarm Template Per-Box MY_BOX / FARM_STAGGER_MS / PEER_BOXES" {
+        It "Writes distinct per-box MY_BOX, FARM_STAGGER_MS, and full PEER_BOXES for both full sync and single-box explicit subset sync" {
+            $st = @{ Farm = $true; Harvest = $true }
+            $normTpl = Build-RoKBoxFlagPlanForFeature -BoxName "__TPL__" -Feature "Farm" -Enabled $true -StateMap $st -MetaMap $null -ClanGroups $null -AssumeNormal $true -DeferWin32Bytes $true
+
+            # 1. Full template sync across all 25 boxes
+            $workAll = [RoKFlagSyncNative]::CreateApplyTemplatePlansWork($normTpl, $null, $null, $AccountsRoot, @(), "test-all")
+            [void]$workAll.Invoke([System.Threading.CancellationToken]::None)
+
+            $cfg1 = [System.IO.File]::ReadAllText((Join-Path $AccountsRoot "Acc_1\save\autofarm_cfg.txt"))
+            $cfg3 = [System.IO.File]::ReadAllText((Join-Path $AccountsRoot "Acc_3\save\autofarm_cfg.txt"))
+            ($cfg1 -match '(?m)^MY_BOX=Acc_1$') | Should Be $true
+            ($cfg1 -match '(?m)^FARM_STAGGER_MS=0$') | Should Be $true
+            ($cfg1 -match '(?m)^PEER_BOXES=.*Acc_3') | Should Be $true
+            ($cfg1 -match '(?m)^PEER_BOXES=.*Acc_1(,|$)') | Should Be $false
+
+            ($cfg3 -match '(?m)^MY_BOX=Acc_3$') | Should Be $true
+            ($cfg3 -match '(?m)^FARM_STAGGER_MS=3000$') | Should Be $true
+            ($cfg3 -match '(?m)^PEER_BOXES=.*Acc_1') | Should Be $true
+            ($cfg3 -match '(?m)^PEER_BOXES=.*Acc_25') | Should Be $true
+            ($cfg3 -match '(?m)^PEER_BOXES=.*Acc_3(,|$)') | Should Be $false
+
+            # 2. Single-box explicit subset sync (Acc_3 only) must STILL preserve global stagger (3000ms) and full peer roster
+            [System.IO.File]::Delete((Join-Path $AccountsRoot "Acc_3\save\autofarm_cfg.txt"))
+            $workSub = [RoKFlagSyncNative]::CreateApplyTemplatePlansWork($normTpl, $null, [string[]]@("Acc_3"), $AccountsRoot, @(), "test-sub")
+            [void]$workSub.Invoke([System.Threading.CancellationToken]::None)
+
+            $cfg3Sub = [System.IO.File]::ReadAllText((Join-Path $AccountsRoot "Acc_3\save\autofarm_cfg.txt"))
+            ($cfg3Sub -match '(?m)^MY_BOX=Acc_3$') | Should Be $true
+            ($cfg3Sub -match '(?m)^FARM_STAGGER_MS=3000$') | Should Be $true
+            ($cfg3Sub -match '(?m)^PEER_BOXES=.*Acc_1') | Should Be $true
+            ($cfg3Sub -match '(?m)^PEER_BOXES=.*Acc_25') | Should Be $true
+        }
+    }
+
     Describe "Non-Destructive Workspace Integrity" {
         It "Passes 7-bit ASCII & AST cleanliness on UiResponsivenessAndAsync.Tests.ps1 and leaves repo Accounts/ and config/ untouched" {
             $selfPath = Join-Path $script:TestsDir "UiResponsivenessAndAsync.Tests.ps1"

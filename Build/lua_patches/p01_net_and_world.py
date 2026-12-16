@@ -452,7 +452,8 @@ return function(self, hid)
 
     if HeroHandler and HeroHandler.GetHeroConfig then
         local okC, cfg = pcall(HeroHandler.GetHeroConfig, HeroHandler, hid)
-        if okC and type(cfg) == "table" then
+        local tCfg = type(cfg)
+        if okC and (tCfg == "table" or tCfg == "userdata") then
             if type(cfg.Tag) == "string" and cfg.Tag ~= "" then
                 for tok in string.gmatch(cfg.Tag, "[^,]+") do
                     if tonumber(tok) == 9 then
@@ -917,8 +918,8 @@ return function(self)
         local lastSync = tonumber(self._lastTerrSyncMs) or 0
         if (lastSync <= 0 or nowMs < lastSync or (nowMs - lastSync) >= 12000) and WorldMgr and WorldMgr.UpdateViewReq then
             local cPos = cityChar.pos
-            if type(cPos) == "table" and cPos.x and cPos.y then
-                WorldMgr:UpdateViewReq(cPos.x, cPos.y, 1, true)
+            if (type(cPos) == "table" or type(cPos) == "userdata") and tonumber(cPos.x) and tonumber(cPos.y) then
+                WorldMgr:UpdateViewReq(tonumber(cPos.x), tonumber(cPos.y), 1, true)
                 self._lastTerrSyncMs = nowMs
             end
         end
@@ -974,9 +975,9 @@ return function(self)
     end
 
     -- 8b. R1 + R3 helpers
-    local function calcFarmUnitsAndLoad(heroCap, openSlots, resType, rIdx, lvNum, nodeRem)
+    local function calcFarmUnitsAndLoad(heroCap, openSlots, resType, rIdx, lvNum, nodeRem, isAllyMine)
         if self.CalcAutoFarmUnits then
-            return self:CalcAutoFarmUnits(mainHeroId, heroCap, openSlots, resType, rIdx, lvNum, nodeRem, nil)
+            return self:CalcAutoFarmUnits(mainHeroId, heroCap, openSlots, resType, rIdx, lvNum, nodeRem, nil, isAllyMine)
         end
         return nil, 0, 0
     end
@@ -1153,6 +1154,9 @@ return function(self)
                     if type(bPos) == "table" then
                         mx = tonumber(bPos.x or bPos.X)
                         my = tonumber(bPos.y or bPos.Y)
+                    elseif type(bPos) == "userdata" then
+                        mx = tonumber(bPos.x)
+                        my = tonumber(bPos.y)
                     end
                     if not mx or not my then
                         mx = tonumber(b.x or b.X)
@@ -1200,7 +1204,7 @@ return function(self)
         local rawHeroCap = HeroHandler and HeroHandler.GetHeroLeadershipWithVice and HeroHandler:GetHeroLeadershipWithVice(mainHeroId, nil, false, true) or nil
         local heroCap = tonumber(rawHeroCap) or 10000
         if heroCap <= 0 then heroCap = 10000 end
-        local sendUnits, totalSelected, estCarryLoad = calcFarmUnitsAndLoad(heroCap, openSlotsVal, bestMine.rType, bestMine.rIdx, 1, bestMine.remain)
+        local sendUnits, totalSelected, estCarryLoad = calcFarmUnitsAndLoad(heroCap, openSlotsVal, bestMine.rType, bestMine.rIdx, 1, bestMine.remain, true)
         if not sendUnits or totalSelected <= 0 or not WorldMgr or not WorldMgr.DispatchTroopReq then
             return false
         end
@@ -1248,9 +1252,20 @@ return function(self)
     end
 
     -- 9. R1 Alliance Mine priority, then R4 Nearest-First Multi-Level Sweep across ALL enabled resources
-    local cx = (type(cityChar.pos) == "table" and tonumber(cityChar.pos.x)) or nil
-    local cy = (type(cityChar.pos) == "table" and tonumber(cityChar.pos.y)) or nil
+    local cx, cy = nil, nil
+    if type(cityChar.pos) == "table" then
+        cx = tonumber(cityChar.pos.x or cityChar.pos.X)
+        cy = tonumber(cityChar.pos.y or cityChar.pos.Y)
+    elseif type(cityChar.pos) == "userdata" then
+        cx = tonumber(cityChar.pos.x)
+        cy = tonumber(cityChar.pos.y)
+    end
     local openSlotsNow = math.max(1, math.min(effMaxFarmMarches - activeMarches, #idleGathHeroes))
+    local mainHeroCapNow = (#idleGathHeroes > 0 and tonumber(idleGathHeroes[1].cap)) or 10000
+    if mainHeroCapNow <= 0 then mainHeroCapNow = 10000 end
+    local _, _, maxCarryLoadNow = calcFarmUnitsAndLoad(mainHeroCapNow, 1, resConst[1], 1, 1, 999999999)
+    self._farmMaxCarryLoad = tonumber(maxCarryLoadNow) or 0
+    self._farmActiveMarches = activeMarches
     local cfgNow = readAutoFarmCfg(cacheDir)
     if not self._farmWasEnabled then
         self._farmWasEnabled = true
@@ -1351,6 +1366,7 @@ return function(self)
             local function isBetterCached(a, b)
                 if not a then return false end
                 if not b then return true end
+                if (a.canClear == true) ~= (b.canClear == true) then return (a.canClear == true) end
                 if a.distSq ~= b.distSq then return a.distSq < b.distSq end
                 if a.lv ~= b.lv then return a.lv > b.lv end
                 if a.remain ~= b.remain then return a.remain > b.remain end
@@ -1510,6 +1526,7 @@ return function(self, rssType, level, key)
     local function isBetterFarmCandidate(a, b)
         if not a then return false end
         if not b then return true end
+        if (a.canClear == true) ~= (b.canClear == true) then return (a.canClear == true) end
         if a.distSq ~= b.distSq then return a.distSq < b.distSq end
         if a.lv ~= b.lv then return a.lv > b.lv end
         if a.remain ~= b.remain then return a.remain > b.remain end
@@ -1930,6 +1947,47 @@ return function(self, rssType, level, key)
     if not sendUnits or totalSelected <= 0 or not WorldMgr or not WorldMgr.DispatchTroopReq then
         return
     end
+    -- If we cannot clear this node completely and we already have marches out gathering, wait for troops to return
+    -- instead of leaving a half-eaten node that won't despawn/respawn.
+    if (tonumber(self._farmActiveMarches) or 0) > 0 then
+        local chkRem = nodeRem
+        local sch = (WorldMapHandler and WorldMapHandler.GetCurSchema and WorldMapHandler:GetCurSchema()) or 0
+        if chkRem <= 0 and WorldMapHandler and WorldMapHandler.GetGatherTileConfig then
+            local okGc, gcVal = pcall(WorldMapHandler.GetGatherTileConfig, WorldMapHandler, rssType, lvNum or 1, sch)
+            if okGc and (type(gcVal) == "table" or type(gcVal) == "userdata") then
+                local okM, mv = pcall(function() return gcVal.Max or gcVal.ResCount or gcVal.Amount or gcVal.Capacity end)
+                if okM and tonumber(mv) and tonumber(mv) > 0 then chkRem = tonumber(mv) end
+            end
+        end
+        if chkRem <= 0 and lvNum then
+            local lvI = math.max(1, math.min(6, math.floor(tonumber(lvNum) or 1)))
+            local defMaxH = {
+                [1] = { 42000, 84000, 168000, 315000, 630000, 1260000 },
+                [2] = { 42000, 84000, 168000, 315000, 630000, 1260000 },
+                [3] = { 31500, 63000, 126000, 236250, 472500, 945000 },
+                [4] = { 20000, 40000, 80000,  150000, 300000, 600000 },
+            }
+            chkRem = (defMaxH[rIdx] or defMaxH[1])[lvI] or 0
+        end
+        if chkRem > 0 then
+            local chkRatio = nil
+            if type(nodeObj) == "table" and type(nodeObj.rss) == "table" and tonumber(nodeObj.rss.loadRatio) and tonumber(nodeObj.rss.loadRatio) > 0 then
+                chkRatio = tonumber(nodeObj.rss.loadRatio)
+            elseif WorldMapHandler and WorldMapHandler.GetRssLoadRatio then
+                local okR, rv = pcall(WorldMapHandler.GetRssLoadRatio, WorldMapHandler, rssType, lvNum or 1, sch)
+                if okR and tonumber(rv) and tonumber(rv) > 0 then chkRatio = tonumber(rv) end
+            end
+            if not chkRatio or chkRatio <= 0 then
+                local defR = { [1] = 1.0, [2] = 1.0, [3] = 1.4, [4] = 2.0 }
+                chkRatio = defR[rIdx] or 1.0
+            end
+            local needNodeLoad = math.ceil(chkRem * chkRatio)
+            if estCarryLoad + 0.001 < needNodeLoad then
+                self.autoFarmWaitMs = 4500
+                return
+            end
+        end
+    end
 
     local estYield = (nodeRem > 0) and math.min(estCarryLoad, nodeRem) or estCarryLoad
     if type(self._farmMarchByHero) ~= "table" then self._farmMarchByHero = {} end
@@ -2019,27 +2077,38 @@ return function(self, points, lvNum, rIdx)
         end
     end
 
-    -- Resolve city coordinates; fail closed (return nil) if city coords cannot be resolved
+    -- Resolve city coordinates (supports both Lua table and UnityEngine.Vector2 userdata); fail closed if unresolved
+    local function extractXY(pt)
+        local tp = type(pt)
+        if tp == "table" then
+            return tonumber(pt.x or pt.X or pt[1]), tonumber(pt.y or pt.Y or pt[2])
+        elseif tp == "userdata" then
+            local ok1, wx1, wy1 = pcall(function() return pt.x, pt.y end)
+            if ok1 and tonumber(wx1) and tonumber(wy1) then
+                return tonumber(wx1), tonumber(wy1)
+            end
+            local ok2, wx2, wy2 = pcall(function() return pt.X, pt.Y end)
+            if ok2 and tonumber(wx2) and tonumber(wy2) then
+                return tonumber(wx2), tonumber(wy2)
+            end
+        end
+        return nil, nil
+    end
     local cx, cy = nil, nil
     if WorldMapHandler and WorldMapHandler.GetMyCityId and WorldMapHandler.GetChar then
         local cid = WorldMapHandler:GetMyCityId()
         local cObj = cid and WorldMapHandler:GetChar(cid)
-        local cPos = type(cObj) == "table" and cObj.pos or nil
-        if type(cPos) == "table" then
-            cx = tonumber(cPos.x)
-            cy = tonumber(cPos.y)
+        if type(cObj) == "table" then
+            cx, cy = extractXY(cObj.pos)
         end
     end
     if (not cx or not cy) and CityBuildHandler then
         local mp = (CityBuildHandler.GetMyCityPos and CityBuildHandler:GetMyCityPos()) or nil
-        if type(mp) ~= "table" and CityBuildHandler.GetMyCity then
+        if mp == nil and CityBuildHandler.GetMyCity then
             local mc = CityBuildHandler:GetMyCity()
             mp = type(mc) == "table" and mc.pos or nil
         end
-        if type(mp) == "table" then
-            cx = tonumber(mp.x)
-            cy = tonumber(mp.y)
-        end
+        cx, cy = extractXY(mp)
     end
     if not cx or not cy then
         return nil
@@ -2074,10 +2143,30 @@ return function(self, points, lvNum, rIdx)
     local function isBetterCand(a, b)
         if not a then return false end
         if not b then return true end
+        if (a.canClear == true) ~= (b.canClear == true) then return (a.canClear == true) end
         if a.distSq ~= b.distSq then return a.distSq < b.distSq end
         if a.lv ~= b.lv then return a.lv > b.lv end
         if a.remain ~= b.remain then return a.remain > b.remain end
         return tostring(a.pt.CharId) < tostring(b.pt.CharId)
+    end
+
+    local maxCarryLoad = tonumber(self._farmMaxCarryLoad) or 0
+    local defRatiosSel = { [1] = 1.0, [2] = 1.0, [3] = 1.4, [4] = 2.0 }
+    local resConstSel = {
+        [1] = (const_pb and const_pb.Food)  or 1,
+        [2] = (const_pb and const_pb.Wood)  or 2,
+        [3] = (const_pb and const_pb.Stone) or 3,
+        [4] = (const_pb and const_pb.Coin)  or 4,
+    }
+    local curSchemaSel = (WorldMapHandler and WorldMapHandler.GetCurSchema and WorldMapHandler:GetCurSchema()) or 0
+    local selResType = (rIdx and resConstSel[rIdx]) or nil
+    local baseLoadRatio = nil
+    if selResType and WorldMapHandler and WorldMapHandler.GetRssLoadRatio then
+        local okR, rv = pcall(WorldMapHandler.GetRssLoadRatio, WorldMapHandler, selResType, lvNum or 1, curSchemaSel)
+        if okR and tonumber(rv) and tonumber(rv) > 0 then baseLoadRatio = tonumber(rv) end
+    end
+    if not baseLoadRatio or baseLoadRatio <= 0 then
+        baseLoadRatio = (rIdx and defRatiosSel[rIdx]) or 1.0
     end
 
     local nowMs = (GameTimer and GameTimer.ServerTime and tonumber((GameTimer:ServerTime()))) or 0
@@ -2120,6 +2209,7 @@ return function(self, points, lvNum, rIdx)
             -- 2. Minimum Remaining Resource, Unoccupied Node & Incoming March verification
             local rem = nil
             local nodeOwnerAid = nil
+            local nodeLoadRatio = baseLoadRatio
             if pass then
                 local nodeObj = nil
                 if WorldMapHandler and WorldMapHandler.GetChar then
@@ -2127,6 +2217,9 @@ return function(self, points, lvNum, rIdx)
                     if type(nodeObj) == "table" then
                         if type(nodeObj.rss) == "table" and type(nodeObj.rss.ownerAs) == "table" then
                             nodeOwnerAid = tonumber(nodeObj.rss.ownerAs.id)
+                        end
+                        if type(nodeObj.rss) == "table" and tonumber(nodeObj.rss.loadRatio) and tonumber(nodeObj.rss.loadRatio) > 0 then
+                            nodeLoadRatio = tonumber(nodeObj.rss.loadRatio)
                         end
                         if (tonumber(nodeObj.playerId) or 0) > 0 then
                             pass = false
@@ -2184,14 +2277,38 @@ return function(self, points, lvNum, rIdx)
                     or (type(pt.Rss) == "table" and tonumber(pt.Rss.Level))
                     or tonumber(pt.Level)
                     or 1
+                local remFloor = math.floor(rem or 0)
+                local estRemForClear = remFloor
+                if estRemForClear <= 0 then
+                    if selResType and WorldMapHandler and WorldMapHandler.GetGatherTileConfig then
+                        local okGc, gcVal = pcall(WorldMapHandler.GetGatherTileConfig, WorldMapHandler, selResType, math.floor(ptLv), curSchemaSel)
+                        if okGc and (type(gcVal) == "table" or type(gcVal) == "userdata") then
+                            local okM, mv = pcall(function() return gcVal.Max or gcVal.ResCount or gcVal.Amount or gcVal.Capacity end)
+                            if okM and tonumber(mv) and tonumber(mv) > 0 then estRemForClear = tonumber(mv) end
+                        end
+                    end
+                    if estRemForClear <= 0 then
+                        local lvI = math.max(1, math.min(6, math.floor(ptLv)))
+                        local defMaxS = {
+                            [1] = { 42000, 84000, 168000, 315000, 630000, 1260000 },
+                            [2] = { 42000, 84000, 168000, 315000, 630000, 1260000 },
+                            [3] = { 31500, 63000, 126000, 236250, 472500, 945000 },
+                            [4] = { 20000, 40000, 80000,  150000, 300000, 600000 },
+                        }
+                        estRemForClear = (defMaxS[rIdx] or defMaxS[1])[lvI] or 0
+                    end
+                end
+                local reqNodeLoad = (estRemForClear > 0) and math.ceil(estRemForClear * (nodeLoadRatio or 1.0)) or 0
+                local canClear = (maxCarryLoad <= 0) or (reqNodeLoad <= 0) or ((maxCarryLoad + 0.001) >= reqNodeLoad)
                 local cand = {
-                    pt     = pt,
-                    distSq = distSq,
-                    rawKm  = rawKm,
-                    dispKm = dispKm,
-                    lv     = math.floor(ptLv),
-                    remain = math.floor(rem or 0),
-                    resIdx = rIdx,
+                    pt       = pt,
+                    distSq   = distSq,
+                    rawKm    = rawKm,
+                    dispKm   = dispKm,
+                    lv       = math.floor(ptLv),
+                    remain   = remFloor,
+                    resIdx   = rIdx,
+                    canClear = canClear,
                 }
                 if isBetterCand(cand, bestCand) then
                     bestCand = cand
@@ -3279,10 +3396,25 @@ return function(self)
     local idleState = (WorldMapHandler and type(WorldMapHandler.MoveState) == "table" and WorldMapHandler.MoveState.Idle) or nil
     local moveStateConst = (WorldMapHandler and type(WorldMapHandler.MoveState) == "table" and WorldMapHandler.MoveState.Move) or nil
 
+    local function extractXY(pt)
+        local tp = type(pt)
+        if tp == "table" then
+            return tonumber(pt.x or pt.X or pt[1]), tonumber(pt.y or pt.Y or pt[2])
+        elseif tp == "userdata" then
+            local ok1, wx1, wy1 = pcall(function() return pt.x, pt.y end)
+            if ok1 and tonumber(wx1) and tonumber(wy1) then
+                return tonumber(wx1), tonumber(wy1)
+            end
+            local ok2, wx2, wy2 = pcall(function() return pt.X, pt.Y end)
+            if ok2 and tonumber(wx2) and tonumber(wy2) then
+                return tonumber(wx2), tonumber(wy2)
+            end
+        end
+        return nil, nil
+    end
+
     local function addDestPos(pt, rSqVal)
-        if type(pt) ~= "table" then return end
-        local wx = tonumber(pt.x or pt.X or pt[1])
-        local wy = tonumber(pt.y or pt.Y or pt[2])
+        local wx, wy = extractXY(pt)
         if wx and wy and (wx ~= 0 or wy ~= 0) then
             destPoints[#destPoints + 1] = { x = wx, y = wy, rSq = rSqVal or 64 }
             if KingdomGroupMgr then
@@ -3359,7 +3491,7 @@ return function(self)
             end
             if type(peerListStr) == "string" and peerListStr ~= "" then
                 local fwdDir = string.gsub(normCDir, "\\", "/")
-                local accountsDir = string.match(fwdDir, "^(.+/)[^/]+/save/$")
+                local accountsDir = string.match(fwdDir, "^(.+/)[^/]+/[sS][aA][vV][eE]/$")
                 if accountsDir then
                     local mySid = (UserHandler and UserHandler.GetServerId and tonumber((UserHandler:GetServerId()))) or 0
                     local nowSec = (os and os.time and tonumber((os.time()))) or 0
@@ -3429,16 +3561,9 @@ return function(self)
         if type(ch.path) == "table" and #ch.path > 0 and (isMoving or #ch.path >= 2) then
             addDestPos(ch.path[#ch.path], 64)
         end
-        if ((not isMoving) or ch.isFighting == true) and (ch.troop ~= nil or ch.isFighting == true or (sqTypeConst ~= nil and ch.charType == sqTypeConst)) then
-            -- Stationary or fighting troop standing right on top of a resource node
-            local p = ch.pos
-            if type(p) == "table" then
-                local sx = tonumber(p.x or p.X or p[1])
-                local sy = tonumber(p.y or p.Y or p[2])
-                if sx and sy then
-                    destPoints[#destPoints + 1] = { x = sx, y = sy, rSq = 25 }
-                end
-            end
+        if ch.troop ~= nil or ch.isFighting == true or (sqTypeConst ~= nil and ch.charType == sqTypeConst) then
+            -- Any visible troop (stationary, fighting, or arriving) right on top of a resource node (includes KvK ServerToLocalPos)
+            addDestPos(ch.pos, 25)
         end
     end
 
@@ -3554,9 +3679,15 @@ return function(self, charId, px, py, nodeObj, contestedCids, destPoints)
     end
     local nx = tonumber(px)
     local ny = tonumber(py)
-    if (not nx or not ny) and type(nodeObj) == "table" and type(nodeObj.pos) == "table" then
-        nx = tonumber(nodeObj.pos.x or nodeObj.pos.X)
-        ny = tonumber(nodeObj.pos.y or nodeObj.pos.Y)
+    if (not nx or not ny) and type(nodeObj) == "table" and nodeObj.pos ~= nil then
+        local tpPos = type(nodeObj.pos)
+        if tpPos == "table" then
+            nx = tonumber(nodeObj.pos.x or nodeObj.pos.X)
+            ny = tonumber(nodeObj.pos.y or nodeObj.pos.Y)
+        elseif tpPos == "userdata" then
+            local okP, pxu, pyu = pcall(function() return nodeObj.pos.x, nodeObj.pos.y end)
+            if okP then nx = tonumber(pxu); ny = tonumber(pyu) end
+        end
     end
     if nx and ny and type(destPoints) == "table" then
         for i = 1, #destPoints do
@@ -3575,29 +3706,47 @@ end
     p_rss_is_contested['src'] = rss_src
 
     p_rss_calc_units = compile_lua_proto(r"""
-return function(self, heroId, heroCap, openSlots, rssType, rIdx, lvNum, nodeRem, nodeObj)
+return function(self, heroId, heroCap, openSlots, rssType, rIdx, lvNum, nodeRem, nodeObj, isAllianceMine)
     local rawUnits = TrainingHandler and TrainingHandler.GetAllUnit and TrainingHandler:GetAllUnit()
     if type(rawUnits) ~= "table" or #rawUnits == 0 then
         return nil, 0, 0
     end
 
+    local function isObj(v)
+        local tv = type(v)
+        return tv == "table" or tv == "userdata"
+    end
+    local function readField(obj, key)
+        if not isObj(obj) then return nil end
+        if type(obj) == "table" then return obj[key] end
+        local ok, val = pcall(function() return obj[key] end)
+        return ok and val or nil
+    end
+
     -- 1. Resolve resource load ratio & remaining amount (matches real RoK UIObjectSendTroopsMain)
+    local curSchema = (WorldMapHandler and WorldMapHandler.GetCurSchema and WorldMapHandler:GetCurSchema()) or 0
     local gCfg = nil
     if WorldMapHandler and WorldMapHandler.GetGatherTileConfig then
-        local okG, cfgVal = pcall(WorldMapHandler.GetGatherTileConfig, WorldMapHandler, rssType, lvNum or 1)
-        if okG and type(cfgVal) == "table" then
+        local okG, cfgVal = pcall(WorldMapHandler.GetGatherTileConfig, WorldMapHandler, rssType, lvNum or 1, curSchema)
+        if okG and isObj(cfgVal) then
             gCfg = cfgVal
         end
     end
     local loadRatio = nil
-    if WorldMapHandler and WorldMapHandler.GetRssLoadRatio then
-        local okR, rVal = pcall(WorldMapHandler.GetRssLoadRatio, WorldMapHandler, rssType, lvNum or 1)
+    if type(nodeObj) == "table" and type(nodeObj.rss) == "table" and tonumber(nodeObj.rss.loadRatio) and tonumber(nodeObj.rss.loadRatio) > 0 then
+        loadRatio = tonumber(nodeObj.rss.loadRatio)
+    end
+    if (not loadRatio or loadRatio <= 0) and WorldMapHandler and WorldMapHandler.GetRssLoadRatio then
+        local okR, rVal = pcall(WorldMapHandler.GetRssLoadRatio, WorldMapHandler, rssType, lvNum or 1, curSchema)
         if okR and tonumber(rVal) and tonumber(rVal) > 0 then
             loadRatio = tonumber(rVal)
         end
     end
-    if (not loadRatio or loadRatio <= 0) and gCfg and tonumber(gCfg.LoadRaito) and tonumber(gCfg.LoadRaito) > 0 then
-        loadRatio = tonumber(gCfg.LoadRaito)
+    if (not loadRatio or loadRatio <= 0) and gCfg then
+        local cfgLr = tonumber(readField(gCfg, "LoadRaito")) or tonumber(readField(gCfg, "LoadRatio"))
+        if cfgLr and cfgLr > 0 then
+            loadRatio = cfgLr
+        end
     end
     if not loadRatio or loadRatio <= 0 then
         local defRatios = { [1] = 1.0, [2] = 1.0, [3] = 1.4, [4] = 2.0 }
@@ -3613,7 +3762,22 @@ return function(self, heroId, heroCap, openSlots, rssType, rIdx, lvNum, nodeRem,
         end
     end
     if effRem <= 0 and gCfg then
-        effRem = tonumber(gCfg.Max) or tonumber(gCfg.ResCount) or tonumber(gCfg.Amount) or tonumber(gCfg.Capacity) or 0
+        effRem = tonumber(readField(gCfg, "Max"))
+            or tonumber(readField(gCfg, "ResCount"))
+            or tonumber(readField(gCfg, "Amount"))
+            or tonumber(readField(gCfg, "Capacity"))
+            or 0
+    end
+    if effRem <= 0 and lvNum then
+        local lvI = math.max(1, math.min(6, math.floor(tonumber(lvNum) or 1)))
+        local defMax = {
+            [1] = { 42000, 84000, 168000, 315000, 630000, 1260000 },
+            [2] = { 42000, 84000, 168000, 315000, 630000, 1260000 },
+            [3] = { 31500, 63000, 126000, 236250, 472500, 945000 },
+            [4] = { 20000, 40000, 80000,  150000, 300000, 600000 },
+        }
+        local row = defMax[rIdx] or defMax[1]
+        effRem = row[lvI] or 0
     end
 
     -- 2. Compute real RoK Troop Load Buff (BuffHandler "Troops_Load" + HeroHandler buff 8000)
@@ -3634,11 +3798,13 @@ return function(self, heroId, heroCap, openSlots, rssType, rIdx, lvNum, nodeRem,
     if loadBuff > 10.0 then loadBuff = 10.0 end
     local loadMult = 1.0 + loadBuff
 
-    -- 3. Collect all idle units with REAL uData.Load (TrainingHandler:GetUnitLoad is empty in real RoK!)
+    -- 3. Collect all idle units with REAL uData.Load (supports BOTH table and Unity/Tolua userdata!)
     local uCands = {}
     local totalIdle = 0
     local siegeBld = const_pb and const_pb.SiegeWorkshop or nil
-    local siegeType = (TrainingHandler and type(TrainingHandler.UnitType) == "table" and tonumber(TrainingHandler.UnitType.Siege)) or 4
+    local siegeType = (type(UnitType) == "table" and tonumber(UnitType.Siege))
+        or (TrainingHandler and type(TrainingHandler.UnitType) == "table" and tonumber(TrainingHandler.UnitType.Siege))
+        or 4
     local sFb = { [1] = 20, [2] = 24, [3] = 28, [4] = 32, [5] = 38 }
     local oFb = { [1] = 10, [2] = 12, [3] = 14, [4] = 16, [5] = 19 }
     for i = 1, #rawUnits do
@@ -3650,13 +3816,15 @@ return function(self, heroId, heroCap, openSlots, rssType, rIdx, lvNum, nodeRem,
                 local isSiege = false
                 local tier = 1
                 local bLd = nil
-                if type(uData) == "table" then
-                    local uType = tonumber(uData.Type)
-                    isSiege = ((siegeBld ~= nil and uData.BuildingType == siegeBld)
+                if isObj(uData) then
+                    local uType = tonumber(readField(uData, "Type"))
+                    local uBld  = readField(uData, "BuildingType")
+                    isSiege = ((siegeBld ~= nil and uBld == siegeBld)
                         or (uType ~= nil and (uType == siegeType or uType == 4)))
-                    tier = math.max(1, math.floor(tonumber(uData.Tier) or 1))
-                    if tonumber(uData.Load) and tonumber(uData.Load) > 0 then
-                        bLd = tonumber(uData.Load)
+                    tier = math.max(1, math.floor(tonumber(readField(uData, "Tier")) or 1))
+                    local rawLd = tonumber(readField(uData, "Load"))
+                    if rawLd and rawLd > 0 then
+                        bLd = rawLd
                     end
                 end
                 if (not bLd or bLd <= 0) and TrainingHandler.GetUnitLoad then
@@ -3694,15 +3862,14 @@ return function(self, heroId, heroCap, openSlots, rssType, rIdx, lvNum, nodeRem,
         end)
     end
 
-    -- 5. Allocate exact units needed for node load, capped by slotCap
+    -- 5. Allocate exact units needed to CLEAR the full node load (never split by openSlots on normal nodes; only split on huge shared Alliance Mines or unknown remain)
     local effSlots = math.max(1, tonumber(openSlots) or 1)
     local slotCap = tonumber(heroCap) or 10000
     if slotCap <= 0 then slotCap = 10000 end
-    if effSlots >= 2 and totalIdle < (slotCap * effSlots) then
+    local reqLoad = (effRem > 0) and math.ceil(effRem * loadRatio) or 0
+    if (isAllianceMine == true or reqLoad <= 0) and effSlots >= 2 and totalIdle < (slotCap * effSlots) then
         slotCap = math.min(slotCap, math.max(1, math.ceil(totalIdle / effSlots)))
     end
-
-    local reqLoad = (effRem > 0) and math.ceil(effRem * loadRatio) or 0
     local sendUnits = {}
     local accUnits = 0
     local accLoad = 0
@@ -3764,7 +3931,7 @@ return function(self, cacheDir, nowMs)
         end
         f:close()
     end
-    return "claims_synced_ok_even_pad0"
+    return "claims_synced_ok_even_pad000001"
 end
 """, '@RSH_SyncAutoFarmClaimsFile.lua')
     p_rss_sync_claims['src'] = rss_src

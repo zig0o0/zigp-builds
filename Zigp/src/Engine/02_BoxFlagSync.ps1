@@ -226,17 +226,40 @@ public static class RoKFlagSyncNative {
                 }
             }
             var boxList = new List<string>();
-            if (explicitBoxNames != null && explicitBoxNames.Length > 0) {
-                foreach (string eb in explicitBoxNames) {
-                    if (!string.IsNullOrEmpty(eb)) boxList.Add(eb);
-                }
-            } else if (!string.IsNullOrEmpty(accountsRoot) && Directory.Exists(accountsRoot)) {
+            var allPeerSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var allPeerList = new List<string>();
+            if (!string.IsNullOrEmpty(accountsRoot) && Directory.Exists(accountsRoot)) {
                 try {
                     foreach (string dir in Directory.GetDirectories(accountsRoot)) {
                         string nm = Path.GetFileName(dir);
-                        if (!string.IsNullOrEmpty(nm)) boxList.Add(nm);
+                        if (!string.IsNullOrEmpty(nm) && allPeerSet.Add(nm)) allPeerList.Add(nm);
                     }
                 } catch {}
+            }
+            if (explicitBoxNames != null && explicitBoxNames.Length > 0) {
+                foreach (string eb in explicitBoxNames) {
+                    if (!string.IsNullOrEmpty(eb)) {
+                        boxList.Add(eb);
+                        if (allPeerSet.Add(eb)) allPeerList.Add(eb);
+                    }
+                }
+            } else {
+                boxList.AddRange(allPeerList);
+            }
+            Comparison<string> boxSort = delegate(string a, string b) {
+                int na = 999999, nb = 999999;
+                var ma = System.Text.RegularExpressions.Regex.Match(a ?? "", @"(\d+)$");
+                var mb = System.Text.RegularExpressions.Regex.Match(b ?? "", @"(\d+)$");
+                if (ma.Success) int.TryParse(ma.Groups[1].Value, out na);
+                if (mb.Success) int.TryParse(mb.Groups[1].Value, out nb);
+                int cmp = na.CompareTo(nb);
+                return cmp != 0 ? cmp : StringComparer.OrdinalIgnoreCase.Compare(a, b);
+            };
+            allPeerList.Sort(boxSort);
+            boxList.Sort(boxSort);
+            var globalIdxByBox = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            for (int gi = 0; gi < allPeerList.Count; gi++) {
+                globalIdxByBox[allPeerList[gi]] = gi;
             }
             var plans = new BoxFlagPlan[boxList.Count];
             for (int i = 0; i < boxList.Count; i++) {
@@ -249,7 +272,27 @@ public static class RoKFlagSyncNative {
                 bp.SaveDir = Path.Combine(Path.Combine(accountsRoot ?? "", bn), "save");
                 bp.IsPureManual = isMan;
                 bp.WriteRelPaths = src.WriteRelPaths;
-                bp.WriteAsciiContents = src.WriteAsciiContents;
+                string[] wContents = src.WriteAsciiContents;
+                if (src.WriteRelPaths != null && wContents != null) {
+                    for (int w = 0; w < src.WriteRelPaths.Length && w < wContents.Length; w++) {
+                        if (string.Equals(src.WriteRelPaths[w], "autofarm_cfg.txt", StringComparison.OrdinalIgnoreCase) && wContents[w] != null) {
+                            string[] cloned = (string[])wContents.Clone();
+                            var peers = new List<string>(allPeerList.Count);
+                            for (int pi = 0; pi < allPeerList.Count; pi++) {
+                                if (!string.Equals(allPeerList[pi], bn, StringComparison.OrdinalIgnoreCase)) peers.Add(allPeerList[pi]);
+                            }
+                            int gIdx = globalIdxByBox.ContainsKey(bn) ? globalIdxByBox[bn] : i;
+                            string body = cloned[w];
+                            body = System.Text.RegularExpressions.Regex.Replace(body, @"(?m)^MY_BOX=.*$", "MY_BOX=" + bn);
+                            body = System.Text.RegularExpressions.Regex.Replace(body, @"(?m)^FARM_STAGGER_MS=.*$", "FARM_STAGGER_MS=" + (gIdx * 1500));
+                            body = System.Text.RegularExpressions.Regex.Replace(body, @"(?m)^PEER_BOXES=.*$", "PEER_BOXES=" + string.Join(",", peers.ToArray()));
+                            cloned[w] = body;
+                            wContents = cloned;
+                            break;
+                        }
+                    }
+                }
+                bp.WriteAsciiContents = wContents;
                 bp.WriteBinRelPaths = src.WriteBinRelPaths;
                 bp.WriteBinaryContents = src.WriteBinaryContents;
                 bp.DeleteRelPaths = src.DeleteRelPaths;

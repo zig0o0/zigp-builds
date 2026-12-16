@@ -1165,6 +1165,204 @@ class TestAutoFarmContestedNodes(unittest.TestCase):
                     self.assertEqual(res["dispDuringStagger"], 0)
                     self.assertEqual(res["box2Cid"], 7002)
 
+    def test_userdata_unitdata_vector2_path_and_full_node_clear_multi_slot(self):
+        """Real RoK returns Lua 5.1 userdata for GetUnitData/GetGatherTileConfig and UnityEngine.Vector2 in ch.path; Siege must still be prioritized first, incoming Vector2 marches skipped, and multi-slot openSlots must NOT slash slotCap below full node clear load."""
+        scen = r"""
+        local function make_ud(tbl, strict)
+            local p = newproxy(true)
+            getmetatable(p).__index = function(_, k)
+                if strict and tbl[k] == nil then
+                    error("C# field '" .. tostring(k) .. "' does not exist")
+                end
+                return tbl[k]
+            end
+            return p
+        end
+
+        UnitType = { Infantry = 1, Cavalry = 2, Archery = 3, Siege = 4 }
+        TrainingHandler.UnitType = nil
+        TrainingHandler.GetUnitLoad = function() return nil end
+        TrainingHandler.GetAllUnit = function()
+            return {
+                { unitId = 104, unitCount = 30000 }, -- T4 Infantry (Load=16)
+                { unitId = 404, unitCount = 30000 }, -- T4 Siege (Load=32)
+            }
+        end
+        TrainingHandler.GetUnitData = function(self, id)
+            if id == 404 then return make_ud({ Type = 4, BuildingType = 14, Tier = 4, Load = 32 }, false) end
+            return make_ud({ Type = 1, BuildingType = 11, Tier = 4, Load = 16 }, false)
+        end
+        WorldMapHandler.GetRssLoadRatio = function() return nil end
+        WorldMapHandler.GetGatherTileConfig = function(self, rt, lv, sch)
+            if rt == 3 then return make_ud({ LoadRaito = 1.4, Max = 600000 }, false) end
+            return make_ud({ LoadRaito = 1.0, Max = 600000 }, false)
+        end
+
+        -- 1. With openSlots=4 and totalIdle=60,000 < heroCap(50,000)*4(200,000),
+        --    old code slashed slotCap to 15,000 (480k load < 840k reqLoad -> partial node!).
+        --    Fixed code MUST allocate 26,250 T4 Siege (26250 * 32 = 840,000 == 600,000 * 1.4) to clear 100%!
+        local u1, cnt1, load1 = RssSearchHandler:CalcAutoFarmUnits(15, 50000, 4, 3, 3, 5, 600000, nil)
+
+        -- 2. Incoming enemy march whose ch.path uses strict UnityEngine.Vector2 userdata (only .x and .y)
+        __add_node(8101, 1, 1, 515, 500, 100000) -- enemy Vector2 path ends at (515, 500) -> SKIP!
+        __add_node(8102, 1, 1, 540, 500, 100000) -- clean -> DISPATCH!
+        _SIM.allChars[98101] = {
+            id = 98101,
+            charType = message_pb.Square,
+            moveState = WorldMapHandler.MoveState.Move,
+            moveId = 77,
+            pos = make_ud({ x = 600, y = 600 }, true),
+            path = {
+                make_ud({ x = 600, y = 600 }, true),
+                make_ud({ x = 515, y = 500 }, true),
+            },
+            troop = { troopId = 98101 },
+        }
+        __run_ticks(4, 3000)
+
+        __RESULT = {
+            u1 = u1,
+            cnt1 = cnt1,
+            load1 = load1,
+            dispatches = _SIM.dispatches,
+        }
+        """
+        for ed in EDITIONS:
+            with self.subTest(edition=ed):
+                res = _run_scenario(ed, scen)
+                self.assertEqual(len(res["u1"]), 1)
+                self.assertEqual(res["u1"][0]["unitId"], 404)
+                self.assertEqual(res["u1"][0]["unitCount"], 26250)
+                self.assertGreaterEqual(res["load1"], 840000)
+                self.assertEqual(len(res["dispatches"]), 1)
+                self.assertEqual(res["dispatches"][0]["charId"], 8102)
+
+    def test_prefer_clearable_node_over_closer_unclearable_and_wait_when_active(self):
+        """AutoFarm must prefer a slightly farther node it can 100% clear over a closer huge node it would leave half-eaten, and if activeMarches > 0 with only un-clearable nodes left, wait for troops to return instead of ruining nodes."""
+        scen = r"""
+        _SIM.maxMarches = 4
+        HeroHandler.Heros = { { Id = 15 }, { Id = 38 } }
+        TrainingHandler.GetUnitLoad = function() return nil end
+        TrainingHandler.GetAllUnit = function()
+            return { { unitId = 404, unitCount = 10000 } } -- max carry load = 320,000
+        end
+        TrainingHandler.GetUnitData = function(self, id)
+            return { Type = 4, BuildingType = 14, Tier = 4, Load = 32 }
+        end
+
+        -- Node 8201 is CLOSER (1.5km) but Lv6 Food (1,260,000 > 320,000 -> CANNOT clear)
+        -- Node 8202 is FARTHER (4.0km) but Lv4 Food (315,000 <= 320,000 -> CAN clear 100%!)
+        __add_node(8201, 1, 2, 515, 500, 1260000)
+        __add_node(8202, 1, 1, 540, 500, 315000)
+
+        __run_ticks(4, 3000)
+        local firstCid = (_SIM.dispatches[1] and _SIM.dispatches[1].charId) or 0
+
+        -- Now simulate 1 active march out gathering, and ONLY un-clearable 1,260,000 node 8201 remaining:
+        _SIM.dispatches = {}
+        _SIM.myTroops = {
+            [1] = { troopId = 1, charId = 8202, troop = { heros = { { heroId = 15 } } } },
+        }
+        RssSearchData.LocalData = {}
+        _SIM.searchPoints[RssSearchHandler:GetKey(1, 1)] = {}
+        __run_ticks(4, 3000)
+        local secondDispCnt = #_SIM.dispatches
+
+        __RESULT = {
+            firstCid = firstCid,
+            secondDispCnt = secondDispCnt,
+        }
+        """
+        for ed in EDITIONS:
+            with self.subTest(edition=ed):
+                res = _run_scenario(ed, scen)
+                self.assertEqual(res["firstCid"], 8202)
+                self.assertEqual(res["secondDispCnt"], 0)
+
+    def test_unloaded_remote_lv6_estimated_unclearable_vector2_city_and_kvk_ch_pos(self):
+        """Unloaded remote Lv6 node (rem==nil, nodeObj==nil) must be estimated as un-clearable rather than beating a clearable Lv3 node; Vector2 userdata cityChar.pos must work; KvK stationary troop ch.pos must be converted via ServerToLocalPos; and activeMarches>0 must block partial dispatch even when nodeRem==0."""
+        scen = r"""
+        local function make_ud(tbl, strict)
+            local p = newproxy(true)
+            getmetatable(p).__index = function(_, k)
+                if strict and tbl[k] == nil then
+                    error("C# field '" .. tostring(k) .. "' does not exist")
+                end
+                return tbl[k]
+            end
+            return p
+        end
+
+        -- 1. Strict UnityEngine.Vector2 userdata on cityChar.pos
+        local cityObj = WorldMapHandler:GetChar(_SIM.cityId)
+        cityObj.pos = make_ud({ x = 500, y = 500 }, true)
+        CityBuildHandler = CityBuildHandler or {}
+        CityBuildHandler.GetMyCityPos = function() return make_ud({ x = 500, y = 500 }, true) end
+
+        -- KvK coordinate shift: server -> local (-1000, -1000)
+        KingdomGroupMgr = {
+            ServerToLocalPos = function(self, x, y)
+                return x - 1000, y - 1000
+            end,
+        }
+
+        RssSearchData.MaxLv = { [1] = 3, [2] = 1, [3] = 6, [4] = 1 }
+        _SIM.maxMarches = 4
+        HeroHandler.Heros = { { Id = 15 }, { Id = 38 } }
+        TrainingHandler.GetUnitLoad = function() return nil end
+        TrainingHandler.GetAllUnit = function()
+            return { { unitId = 404, unitCount = 6250 } } -- max carry load = 6250 * 32 = 200,000
+        end
+        TrainingHandler.GetUnitData = function(self, id)
+            return make_ud({ Type = 4, BuildingType = 14, Tier = 4, Load = 32 }, false)
+        end
+
+        -- Node 8301: Lv6 Stone at 1.5km, UNLOADED (nodeObj=nil, RssInfo=nil -> rem=nil!).
+        --            Estimated load = 945,000 * 1.4 = 1,323,000 > 200,000 -> CANNOT clear!
+        local kStone6 = RssSearchHandler:GetKey(3, 6)
+        _SIM.searchPoints[kStone6] = { { CharId = 8301, X = 515, Y = 500 } }
+
+        -- Node 8302: Lv3 Food at 2.5km, occupied by KvK stationary enemy whose ch.pos is in SERVER coords (1525, 1500)
+        __add_node(8302, 1, 3, 525, 500, 168000)
+        _SIM.allChars[98302] = {
+            id = 98302,
+            charType = message_pb.Square,
+            moveState = WorldMapHandler.MoveState.Idle,
+            pos = make_ud({ x = 1525, y = 1500 }, true),
+            troop = { troopId = 98302 },
+        }
+
+        -- Node 8303: Lv3 Food at 3.5km, clean & clearable (168,000 <= 200,000)
+        __add_node(8303, 1, 3, 535, 500, 168000)
+
+        local f3 = io.open(_SIM.cacheDir .. "autofarm_r3.on", "w")
+        f3:write("1"); f3:close()
+
+        __run_ticks(14, 3000)
+        local firstCid = (_SIM.dispatches[1] and _SIM.dispatches[1].charId) or 0
+
+        -- 2. Now simulate activeMarches=1 and ONLY the unloaded Lv6 Stone node 8301 remaining (UpdateViewReq no-op -> nodeRem==0).
+        --    Pre-dispatch guard must still estimate Lv6 Stone > 200,000 and refuse to dispatch!
+        _SIM.dispatches = {}
+        _SIM.myTroops = {
+            [1] = { troopId = 1, charId = 8303, troop = { heros = { { heroId = 15 } } } },
+        }
+        RssSearchData.LocalData = {}
+        _SIM.searchPoints[RssSearchHandler:GetKey(1, 3)] = {}
+        __run_ticks(14, 3000)
+        local secondDispCnt = #_SIM.dispatches
+
+        __RESULT = {
+            firstCid = firstCid,
+            secondDispCnt = secondDispCnt,
+        }
+        """
+        for ed in EDITIONS:
+            with self.subTest(edition=ed):
+                res = _run_scenario(ed, scen)
+                self.assertEqual(res["firstCid"], 8303)
+                self.assertEqual(res["secondDispCnt"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()
