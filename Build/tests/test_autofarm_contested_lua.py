@@ -824,6 +824,261 @@ class TestAutoFarmContestedNodes(unittest.TestCase):
                 self.assertEqual(len(res["dispatches"]), 1)
                 self.assertEqual(res["dispatches"][0]["charId"], 902)
 
+    def test_real_rok_udata_load_buff_and_siege_priority(self):
+        """Real RoK TrainingHandler:GetUnitLoad() returns nil; CalcAutoFarmUnits must read uData.Load, apply BuffHandler+HeroHandler load buffs, and prioritize Siege (highest load) before combat troops."""
+        scen = r"""
+        TrainingHandler.UnitType = { Infantry = 1, Cavalry = 2, Archery = 3, Siege = 4 }
+        TrainingHandler.GetUnitLoad = function() return nil end
+        TrainingHandler.GetAllUnit = function()
+            return {
+                { unitId = 104, unitCount = 50000 }, -- T4 Infantry (Load=16)
+                { unitId = 401, unitCount = 1000 },  -- T1 Siege (Load=20)
+                { unitId = 404, unitCount = 3000 },  -- T4 Siege (Load=32)
+            }
+        end
+        TrainingHandler.GetUnitData = function(self, id)
+            if id == 404 then return { Type = 4, Tier = 4, Load = 32 } end
+            if id == 401 then return { Type = 4, Tier = 1, Load = 20 } end
+            return { Type = 1, Tier = 4, Load = 16 }
+        end
+        BuffHandler = {
+            GetBuffValueByKey = function(self, k)
+                if k == "Troops_Load" then return 0.25 end
+                return 0
+            end,
+        }
+        HeroHandler.GetHeroBuffValue = function(self, hid, vice, buffId)
+            if buffId == 8000 then return 0.25 end
+            return 0
+        end
+
+        -- Case A: 96,000 Food, loadMult = 1.5 -> T4 Siege effLoad = 48 -> exact 2000 T4 Siege
+        local u1, cnt1, load1 = RssSearchHandler:CalcAutoFarmUnits(15, 50000, 1, 1, 1, 3, 96000, nil)
+        -- Case B: 200,000 Food, loadMult = 1.5 -> 3000 T4 Siege (144,000) + 1000 T1 Siege (30,000) + ceil(26000/24)=1084 T4 Inf
+        local u2, cnt2, load2 = RssSearchHandler:CalcAutoFarmUnits(15, 50000, 1, 1, 1, 4, 200000, nil)
+
+        __RESULT = {
+            u1 = u1, cnt1 = cnt1, load1 = load1,
+            u2 = u2, cnt2 = cnt2, load2 = load2,
+        }
+        """
+        for ed in EDITIONS:
+            with self.subTest(edition=ed):
+                res = _run_scenario(ed, scen)
+                self.assertEqual(len(res["u1"]), 1)
+                self.assertEqual(res["u1"][0]["unitId"], 404)
+                self.assertEqual(res["u1"][0]["unitCount"], 2000)
+                self.assertEqual(len(res["u2"]), 3)
+                self.assertEqual(res["u2"][0], {"unitId": 404, "unitCount": 3000})
+                self.assertEqual(res["u2"][1], {"unitId": 401, "unitCount": 1000})
+                self.assertEqual(res["u2"][2], {"unitId": 104, "unitCount": 1084})
+
+    def test_fast_burst_four_marches_single_sweep_zero_collisions(self):
+        """With 4 open slots & 4 gathering heroes, AutoFarm must sweep ONCE, burst-dispatch all 4 marches via cache-first + ACK chaining, never reuse a hero or collide on the same node, and skip perimeter-targeted nodes."""
+        scen = r"""
+        _SIM.maxMarches = 4
+        HeroHandler.Heros = { { Id = 15 }, { Id = 24 }, { Id = 34 }, { Id = 38 } }
+        local searchCount = 0
+        local origSearch = RssSearchHandler.Search
+        RssSearchHandler.Search = function(self, rssType, lv)
+            if rssType == 0 then return origSearch(self, rssType, lv) end
+            searchCount = searchCount + 1
+            local key = self:GetKey(rssType, lv)
+            RssSearchData.LocalData[key] = {
+                Tick = MapData.tick,
+                Points = _SIM.searchPoints[key] or {},
+            }
+            self:HandleAutoFarmSearchResult(rssType, lv, key)
+        end
+
+        -- Simulate REAL async DispatchTroopReq (ACK arrives 100ms later, BEFORE GetMyTroops updates!)
+        local pendingAcks = {}
+        WorldMgr.DispatchTroopReq = function(self, heros, units, tag, dstPos, targetCharId, stay)
+            local hid = heros and heros[1] or 0
+            _SIM.dispatches[#_SIM.dispatches + 1] = {
+                heroId = hid,
+                charId = targetCharId,
+                dstX = dstPos and dstPos.x or 0,
+                dstY = dstPos and dstPos.y or 0,
+            }
+            pendingAcks[#pendingAcks + 1] = { heroId = hid, charId = targetCharId }
+        end
+
+        -- 4 clean nodes + 1 enemy-occupied + 1 node with enemy march stopping 7 units (0.7km) at perimeter
+        __add_node(1101, 1, 1, 510, 500, 100000, { rss = { playerId = 99999 } }) -- occupied -> SKIP
+        __add_node(1102, 1, 1, 520, 500, 100000) -- enemy stopping at (513, 500) -> SKIP (dist=7, rSq=49<=64)
+        __add_node(1103, 1, 1, 540, 500, 100000) -- clean #1
+        __add_node(1104, 1, 1, 555, 500, 100000) -- clean #2
+        __add_node(1105, 1, 2, 570, 500, 120000) -- clean #3
+        __add_node(1106, 1, 2, 585, 500, 120000) -- clean #4
+
+        -- Enemy march stopping 7 units away from 1102 (rSq=49 <= 64)
+        _SIM.allChars[9102] = {
+            id = 9102,
+            charType = message_pb.Square,
+            moveState = WorldMapHandler.MoveState.Move,
+            moveId = 88,
+            path = { { x = 700, y = 700 }, { x = 513, y = 500 } },
+            troop = { troopId = 9102 },
+        }
+
+        -- Single AutoFarmTick starts chained sweep (Lv1 -> Lv2) and dispatches March #1
+        _SIM.nowMs = _SIM.nowMs + 3000
+        RssSearchHandler:AutoFarmTick()
+
+        -- Deliver async ACKs 100ms apart (WITHOUT updating _SIM.myTroops yet!) -> burst must launch all 4 marches!
+        local guard = 0
+        while #pendingAcks > 0 and guard < 10 do
+            guard = guard + 1
+            local ack = table.remove(pendingAcks, 1)
+            _SIM.nowMs = _SIM.nowMs + 100
+            RssSearchHandler:OnAutoFarmDispatchAck(1)
+        end
+
+        __RESULT = {
+            searchCount = searchCount,
+            dispatches = _SIM.dispatches,
+        }
+        """
+        for ed in EDITIONS:
+            with self.subTest(edition=ed):
+                res = _run_scenario(ed, scen)
+                # Only 1 sweep (2 searches: Lv1 + Lv2), NOT 4 sweeps (8 searches)!
+                self.assertEqual(res["searchCount"], 2)
+                self.assertEqual(len(res["dispatches"]), 4)
+                cids = [d["charId"] for d in res["dispatches"]]
+                hids = [d["heroId"] for d in res["dispatches"]]
+                self.assertEqual(cids, [1103, 1104, 1105, 1106])
+                self.assertEqual(len(set(hids)), 4)
+
+    def test_real_netmessagemgr_callbacks_burst_and_kvk_serverid_collision(self):
+        """Faithfully models real RoK NetMessageMgr.ls proto[35] (callbacks removed AFTER cbFunc returns, so HasRequest is true inside both ApiSearchRssAck and ApiDispatchTroopAck), MapData.tick = { Tick = N }, ServerToLocalPosByServerId, and raw numeric targetId vs session CharId."""
+        scen = r"""
+        _SIM.maxMarches = 4
+        HeroHandler.Heros = { { Id = 15 }, { Id = 24 }, { Id = 34 }, { Id = 38 } }
+        MapData = { tick = { Tick = 42 } }
+        api_module.ApiSearchRssAck = 201
+        api_module.ApiDispatchTroopAck = 203
+
+        WorldMapHandler.BuildCharId = function(self, id)
+            return tostring(id) .. "|99"
+        end
+        KingdomGroupMgr = {
+            ServerToLocalPosByServerId = function(self, x, y, sid)
+                if sid == 4000 then return x - 2000, y - 2000 end
+                return x, y
+            end,
+        }
+
+        -- Realistic NetMessageMgr: table.insert on SendRequest, table.remove AFTER cbFunc returns!
+        local callbacks = {}
+        local searchReqs = 0
+        NetMessageMgr = {
+            HasRequest = function(self, api)
+                for _, cb in ipairs(callbacks) do
+                    if cb.api == api then return true end
+                end
+                return false
+            end,
+            GetStruct = function(self, api)
+                return {}
+            end,
+            SendRequest = function(self, api, rq, cbFunc, expectedApi)
+                if api == api_module.ApiSearchRssReq then
+                    searchReqs = searchReqs + 1
+                end
+                table.insert(callbacks, { api = api, rq = rq, cbFunc = cbFunc, expectedApi = expectedApi })
+            end,
+        }
+
+        -- Restore real-like Search + HandlePointsAfterSearch wired through NetMessageMgr
+        RssSearchHandler.Search = function(self, rssType, lv)
+            if rssType == 0 then return self:AutoFarmTick() end
+            if NetMessageMgr:HasRequest(api_module.ApiSearchRssReq) then return end
+            local rq = NetMessageMgr:GetStruct(api_module.ApiSearchRssReq)
+            rq.ResType = rssType
+            rq.Level = lv
+            NetMessageMgr:SendRequest(api_module.ApiSearchRssReq, rq, function(isErr, content)
+                if not isErr then
+                    self:HandlePointsAfterSearch(rssType, lv, content)
+                end
+            end, api_module.ApiSearchRssAck)
+        end
+        RssSearchHandler.HandlePointsAfterSearch = function(self, rssType, lv, content)
+            local key = self:GetKey(rssType, lv)
+            RssSearchData.LocalData[key] = {
+                Tick = MapData.tick.Tick,
+                Points = _SIM.searchPoints[key] or {},
+            }
+            self:HandleAutoFarmSearchResult(rssType, lv, key)
+        end
+
+        WorldMgr.DispatchTroopReq = function(self, heros, units, tag, dstPos, targetCharId, stay)
+            local hid = heros and heros[1] or 0
+            _SIM.dispatches[#_SIM.dispatches + 1] = { heroId = hid, charId = targetCharId }
+            NetMessageMgr:SendRequest(api_module.ApiDispatchTroopReq, {}, function(isErr, content)
+                RssSearchHandler:OnAutoFarmDispatchAck(1)
+            end, api_module.ApiDispatchTroopAck)
+        end
+
+        -- 2 contested nodes (1 by raw numeric targetId=1201 matching "1201|99", 1 by KvK ServerToLocalPosByServerId path) + 4 clean nodes
+        __add_node("1201|99", 1, 1, 515, 500, 100000)
+        __add_node("1202|99", 1, 1, 525, 500, 100000)
+        __add_node("1203|99", 1, 1, 540, 500, 100000)
+        __add_node("1204|99", 1, 1, 555, 500, 100000)
+        __add_node("1205|99", 1, 2, 570, 500, 120000)
+        __add_node("1206|99", 1, 2, 585, 500, 120000)
+
+        -- Enemy with raw numeric targetId = 1201 (must match "1201|99"!)
+        _SIM.allChars["9201|99"] = {
+            id = "9201|99",
+            charType = message_pb.Square,
+            targetId = 1201,
+            troop = { troopId = 9201 },
+        }
+        -- KvK enemy path in server coords (2525, 2500) -> local (525, 500) via ServerToLocalPosByServerId
+        _SIM.allChars["9202|99"] = {
+            id = "9202|99",
+            charType = message_pb.Square,
+            moveState = WorldMapHandler.MoveState.Move,
+            moveId = 99,
+            path = { { 2700, 2700 }, { 2525, 2500 } },
+            troop = { troopId = 9202 },
+        }
+
+        -- Single AutoFarmTick starts sweep; drain callbacks exactly like real NetMessageMgr proto[35] (cbFunc BEFORE table.remove!)
+        _SIM.nowMs = _SIM.nowMs + 3000
+        RssSearchHandler:AutoFarmTick()
+
+        local guard = 0
+        while #callbacks > 0 and guard < 20 do
+            guard = guard + 1
+            _SIM.nowMs = _SIM.nowMs + 80
+            local entry = callbacks[1]
+            -- Call cbFunc WHILE entry is STILL in callbacks[1] (so HasRequest == true during cbFunc!)
+            entry.cbFunc(false, { Code = 1 }, entry.expectedApi)
+            -- Remove AFTER cbFunc returns (exact NetMessageMgr proto[35] order!)
+            table.remove(callbacks, 1)
+        end
+
+        __RESULT = {
+            searchReqs = searchReqs,
+            dispatches = _SIM.dispatches,
+            remainingCallbacks = #callbacks,
+        }
+        """
+        for ed in EDITIONS:
+            with self.subTest(edition=ed):
+                res = _run_scenario(ed, scen)
+                # Single sweep (2 searches: Lv1 -> chained Lv2 directly via NetMessageMgr), all 4 marches burst-dispatched!
+                self.assertEqual(res["searchReqs"], 2)
+                self.assertEqual(res["remainingCallbacks"], 0)
+                self.assertEqual(len(res["dispatches"]), 4)
+                cids = [d["charId"] for d in res["dispatches"]]
+                hids = [d["heroId"] for d in res["dispatches"]]
+                self.assertEqual(cids, ["1203|99", "1204|99", "1205|99", "1206|99"])
+                self.assertEqual(len(set(hids)), 4)
+
 
 if __name__ == "__main__":
     unittest.main()
