@@ -854,9 +854,12 @@ return function(self)
         return
     end
 
-    -- Mid-march collision guard: recall any of our marching farm troops if another player is already on or converging on the same node
+    -- Mid-march collision guard + keep autofarm_claims.txt synced for sibling boxes
     if self.CheckMidMarchFarmCollisions then
         pcall(self.CheckMidMarchFarmCollisions, self, nowMs)
+    end
+    if self.SyncAutoFarmClaimsFile then
+        pcall(self.SyncAutoFarmClaimsFile, self, cacheDir, nowMs)
     end
 
     if TutorialMgr and TutorialMgr.IsInFTE and TutorialMgr:IsInFTE() then
@@ -2062,6 +2065,8 @@ return function(self, points, lvNum, rIdx)
     local maxDistKm = 50
     local minRemain = 100
     local isTerrMode = false
+    local boxIndex = 0
+    local boxCount = 1
 
     local cacheDir = (eng and eng.GetCachePath and eng.GetCachePath()) or ""
     if cacheDir ~= "" then
@@ -2076,6 +2081,10 @@ return function(self, points, lvNum, rIdx)
                     maxDistKm = tonumber(v) or 50
                 elseif k == "MIN_RSS" then
                     minRemain = tonumber(v) or 100
+                elseif k == "BOX_INDEX" then
+                    boxIndex = math.max(0, math.floor(tonumber(v) or 0))
+                elseif k == "BOX_COUNT" then
+                    boxCount = math.max(1, math.floor(tonumber(v) or 1))
                 end
             end
             fCfg:close()
@@ -2182,6 +2191,7 @@ return function(self, points, lvNum, rIdx)
         contestedCids, destPoints = self:CollectContestedFarmTargets()
     end
     local bestCand = nil
+    local allCands = {}
 
     for i = 1, #points do
         local pt = points[i]
@@ -2315,6 +2325,7 @@ return function(self, points, lvNum, rIdx)
                     resIdx   = rIdx,
                     canClear = canClear,
                 }
+                allCands[#allCands + 1] = cand
                 if isBetterCand(cand, bestCand) then
                     bestCand = cand
                 end
@@ -2324,6 +2335,24 @@ return function(self, points, lvNum, rIdx)
 
     if not bestCand then
         return nil
+    end
+
+    -- Multi-box deterministic nearby-node partitioning: when BOX_COUNT > 1 and multiple clean nodes
+    -- lie within +4 km of the closest clean node, assign each box its own deterministic slot by BOX_INDEX
+    if boxCount > 1 and #allCands >= 2 then
+        table.sort(allCands, isBetterCand)
+        local anchor = allCands[1]
+        local cluster = { anchor }
+        for ci = 2, #allCands do
+            local cc = allCands[ci]
+            if (cc.canClear == anchor.canClear) and (cc.rawKm <= (anchor.rawKm + 4.0)) then
+                cluster[#cluster + 1] = cc
+            end
+        end
+        if #cluster >= 2 then
+            local slotIdx = (boxIndex % #cluster) + 1
+            bestCand = cluster[slotIdx] or anchor
+        end
     end
 
     self.autoFarmLastKm = bestCand.dispKm
@@ -3483,53 +3512,70 @@ return function(self)
         end
     end
 
-    -- Cross-box shared node claims: read sibling boxes' autofarm_claims.txt directly off NTFS
+    -- Cross-box shared node claims: read BOTH host-aggregated autofarm_peer_claims.txt (always readable
+    -- inside this box's own OpenFilePath save\ folder) AND direct sibling autofarm_claims.txt via ACCOUNTS_DIR
     if eng and eng.GetCachePath and io and io.open then
         local rawCDir = eng.GetCachePath()
         if type(rawCDir) == "string" and rawCDir ~= "" then
             local normCDir = rawCDir
             local lastC = string.sub(normCDir, -1)
             if lastC ~= "/" and lastC ~= "\\" then normCDir = normCDir .. "/" end
+            local mySid = (UserHandler and UserHandler.GetServerId and tonumber((UserHandler:GetServerId()))) or 0
+            local nowSec = (os and os.time and tonumber((os.time()))) or 0
+
+            local function readClaimsFile(fPath)
+                local fPeer = io.open(fPath, "r")
+                if not fPeer then return end
+                for pline in fPeer:lines() do
+                    local sidS, cidS, xS, yS, expS = string.match(pline, "^([^|]*)|([^|]*)|([^|]*)|([^|]*)|([^|]*)$")
+                    if cidS and cidS ~= "" then
+                        local pSid = tonumber(sidS) or 0
+                        local pExp = tonumber(expS) or 0
+                        if (nowSec <= 0 or pExp > nowSec) and (mySid <= 0 or pSid <= 0 or pSid == mySid) then
+                            markCid(cidS)
+                            local ppx = tonumber(xS)
+                            local ppy = tonumber(yS)
+                            if ppx and ppy and (ppx ~= 0 or ppy ~= 0) then
+                                local peerRSq = (ppx > 1200 or ppy > 1200) and 1024 or 36
+                                destPoints[#destPoints + 1] = { x = ppx, y = ppy, rSq = peerRSq }
+                            end
+                        end
+                    end
+                end
+                fPeer:close()
+            end
+
+            -- 1. Host-aggregated peer claims inside this box's own save\ folder
+            readClaimsFile(normCDir .. "autofarm_peer_claims.txt")
+
+            -- 2. Direct sibling box claims (0ms latency when Sandboxie allows host reads)
             local peerListStr = nil
             local myBoxName = nil
+            local cfgAccDir = nil
             local fCfg = io.open(normCDir .. "autofarm_cfg.txt", "r")
             if fCfg then
                 for line in fCfg:lines() do
                     local k, v = string.match(line, "^%s*([%w_]+)%s*=%s*(.-)%s*$")
                     if k == "PEER_BOXES" then peerListStr = v
                     elseif k == "MY_BOX" then myBoxName = v
+                    elseif k == "ACCOUNTS_DIR" then cfgAccDir = v
                     end
                 end
                 fCfg:close()
             end
             if type(peerListStr) == "string" and peerListStr ~= "" then
-                local fwdDir = string.gsub(normCDir, "\\", "/")
-                local accountsDir = string.match(fwdDir, "^(.+/)[^/]+/[sS][aA][vV][eE]/$")
+                local accountsDir = nil
+                if type(cfgAccDir) == "string" and cfgAccDir ~= "" then
+                    accountsDir = string.gsub(cfgAccDir, "\\", "/")
+                    if string.sub(accountsDir, -1) ~= "/" then accountsDir = accountsDir .. "/" end
+                else
+                    local fwdDir = string.gsub(normCDir, "\\", "/")
+                    accountsDir = string.match(fwdDir, "^(.+/)[^/]+/[sS][aA][vV][eE]/$")
+                end
                 if accountsDir then
-                    local mySid = (UserHandler and UserHandler.GetServerId and tonumber((UserHandler:GetServerId()))) or 0
-                    local nowSec = (os and os.time and tonumber((os.time()))) or 0
                     for peer in string.gmatch(peerListStr, "[^,%s]+") do
                         if peer ~= myBoxName then
-                            local fPeer = io.open(accountsDir .. peer .. "/save/autofarm_claims.txt", "r")
-                            if fPeer then
-                                for pline in fPeer:lines() do
-                                    local sidS, cidS, xS, yS, expS = string.match(pline, "^([^|]*)|([^|]*)|([^|]*)|([^|]*)|([^|]*)$")
-                                    if cidS and cidS ~= "" then
-                                        local pSid = tonumber(sidS) or 0
-                                        local pExp = tonumber(expS) or 0
-                                        if (nowSec <= 0 or pExp > nowSec) and (mySid <= 0 or pSid <= 0 or pSid == mySid) then
-                                            markCid(cidS)
-                                            local ppx = tonumber(xS)
-                                            local ppy = tonumber(yS)
-                                            if ppx and ppy and (ppx ~= 0 or ppy ~= 0) then
-                                                local peerRSq = (ppx > 1200 or ppy > 1200) and 1024 or 36
-                                                destPoints[#destPoints + 1] = { x = ppx, y = ppy, rSq = peerRSq }
-                                            end
-                                        end
-                                    end
-                                end
-                                fPeer:close()
-                            end
+                            readClaimsFile(accountsDir .. peer .. "/save/autofarm_claims.txt")
                         end
                     end
                 end
@@ -3939,6 +3985,27 @@ return function(self, cacheDir, nowMs)
                     local ttlSec = math.max(15, math.floor((expMs - curMs) / 1000))
                     local expSec = (nowSec > 0) and (nowSec + ttlSec) or 9999999999
                     lines[#lines + 1] = tostring(mySid) .. "|" .. cidS .. "|" .. tostring(math.floor(cx)) .. "|" .. tostring(math.floor(cy)) .. "|" .. tostring(expSec)
+                end
+            end
+        end
+    end
+    if WorldMapHandler and WorldMapHandler.GetMyTroops then
+        local okM, myT = pcall(WorldMapHandler.GetMyTroops, WorldMapHandler)
+        if okM and type(myT) == "table" then
+            local expAct = (nowSec > 0) and (nowSec + 180) or 9999999999
+            for _, v in pairs(myT) do
+                if type(v) == "table" and not v.isFakeTroop then
+                    local tCid = (type(v.moveTarget) == "table" and v.moveTarget.charId) or v.charId or nil
+                    local tCidS = (tCid ~= nil) and tostring(tCid) or ""
+                    if tCidS ~= "" and tCidS ~= "0" and tCidS ~= "0.0" and not string.match(tCidS, "^0+%.?0*[|_]") and not seen[tCidS] then
+                        local nObj = WorldMapHandler.GetChar and WorldMapHandler:GetChar(tCid) or nil
+                        if type(nObj) == "table" and nObj.rss ~= nil then
+                            seen[tCidS] = true
+                            local nx = (type(nObj.pos) == "table" and tonumber(nObj.pos.x)) or 0
+                            local ny = (type(nObj.pos) == "table" and tonumber(nObj.pos.y)) or 0
+                            lines[#lines + 1] = tostring(mySid) .. "|" .. tCidS .. "|" .. tostring(math.floor(nx)) .. "|" .. tostring(math.floor(ny)) .. "|" .. tostring(expAct)
+                        end
+                    end
                 end
             end
         end

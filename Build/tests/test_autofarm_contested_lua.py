@@ -1442,6 +1442,65 @@ class TestAutoFarmContestedNodes(unittest.TestCase):
                 self.assertEqual(res["recalled"], [5001])
                 self.assertTrue(res["blacklisted9102"])
 
+    def test_multibox_nearby_partition_and_host_peer_claims_file(self):
+        """1. Three boxes (BOX_INDEX=0,1,2; BOX_COUNT=3) scanning the exact same 3 nearby nodes at t=0
+        with zero claim files must deterministically partition them (9501, 9502, 9503) with zero collisions.
+        2. Even when PEER_BOXES is empty (strict Sandboxie isolation), autofarm_peer_claims.txt inside
+        the box's own save/ folder blocks peer-claimed nodes."""
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            saves = []
+            for idx in range(3):
+                sv = os.path.join(tmp, f"Acc_{idx + 1}", "save")
+                os.makedirs(sv, exist_ok=True)
+                with open(os.path.join(sv, "autofarm.on"), "w", encoding="utf-8") as f:
+                    f.write("1")
+                with open(os.path.join(sv, "autofarm_r1.on"), "w", encoding="utf-8") as f:
+                    f.write("1")
+                with open(os.path.join(sv, "autofarm_cfg.txt"), "w", encoding="utf-8") as f:
+                    f.write(f"MAX_KM=50\nMIN_RSS=100\nFARM_ALLIANCE=0\nMY_BOX=Acc_{idx + 1}\nBOX_INDEX={idx}\nBOX_COUNT=3\nFARM_STAGGER_MS=0\n")
+                saves.append(sv.replace("\\", "/") + "/")
+
+            # Also create a 4th isolated box with autofarm_peer_claims.txt claiming 9501 & 9502
+            sv_iso = os.path.join(tmp, "IsoBox", "save")
+            os.makedirs(sv_iso, exist_ok=True)
+            with open(os.path.join(sv_iso, "autofarm.on"), "w", encoding="utf-8") as f:
+                f.write("1")
+            with open(os.path.join(sv_iso, "autofarm_r1.on"), "w", encoding="utf-8") as f:
+                f.write("1")
+            with open(os.path.join(sv_iso, "autofarm_cfg.txt"), "w", encoding="utf-8") as f:
+                f.write("MAX_KM=50\nMIN_RSS=100\nFARM_ALLIANCE=0\nBOX_INDEX=0\nBOX_COUNT=1\n")
+            with open(os.path.join(sv_iso, "autofarm_peer_claims.txt"), "w", encoding="utf-8") as f:
+                f.write("4000|9501|510|500|9999999999\n4000|9502|518|500|9999999999\n")
+            iso_lua = sv_iso.replace("\\", "/") + "/"
+
+            scen = f"""
+            local pts = {{
+                __add_node(9501, 1, 1, 510, 500, 100000),
+                __add_node(9502, 1, 1, 518, 500, 100000),
+                __add_node(9503, 1, 1, 526, 500, 100000),
+            }}
+            local picks = {{}}
+            local dirs = {{ "{saves[0]}", "{saves[1]}", "{saves[2]}" }}
+            for i = 1, 3 do
+                eng.GetCachePath = function() return dirs[i] end
+                local p = RssSearchHandler:SelectBestAutoFarmPoint(pts, 1, 1)
+                picks[i] = p and p.CharId or 0
+            end
+            eng.GetCachePath = function() return "{iso_lua}" end
+            local pIso = RssSearchHandler:SelectBestAutoFarmPoint(pts, 1, 1)
+            __RESULT = {{
+                picks = picks,
+                isoPick = pIso and pIso.CharId or 0,
+            }}
+            """
+            for ed in EDITIONS:
+                with self.subTest(edition=ed):
+                    res = _run_scenario(ed, scen)
+                    self.assertEqual(res["picks"], [9501, 9502, 9503])
+                    self.assertEqual(res["isoPick"], 9503)
+
 
 if __name__ == "__main__":
     unittest.main()

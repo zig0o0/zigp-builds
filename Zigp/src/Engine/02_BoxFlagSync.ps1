@@ -282,10 +282,14 @@ public static class RoKFlagSyncNative {
                                 if (!string.Equals(allPeerList[pi], bn, StringComparison.OrdinalIgnoreCase)) peers.Add(allPeerList[pi]);
                             }
                             int gIdx = globalIdxByBox.ContainsKey(bn) ? globalIdxByBox[bn] : i;
+                            string accDirFwd = ((accountsRoot ?? "").Replace('\\', '/').TrimEnd('/')) + "/";
                             string body = cloned[w];
                             body = System.Text.RegularExpressions.Regex.Replace(body, @"(?m)^MY_BOX=.*$", "MY_BOX=" + bn);
+                            body = System.Text.RegularExpressions.Regex.Replace(body, @"(?m)^BOX_INDEX=.*$", "BOX_INDEX=" + gIdx);
+                            body = System.Text.RegularExpressions.Regex.Replace(body, @"(?m)^BOX_COUNT=.*$", "BOX_COUNT=" + Math.Max(1, allPeerList.Count));
                             body = System.Text.RegularExpressions.Regex.Replace(body, @"(?m)^FARM_STAGGER_MS=.*$", "FARM_STAGGER_MS=" + (gIdx * 1500));
                             body = System.Text.RegularExpressions.Regex.Replace(body, @"(?m)^PEER_BOXES=.*$", "PEER_BOXES=" + string.Join(",", peers.ToArray()));
+                            body = System.Text.RegularExpressions.Regex.Replace(body, @"(?m)^ACCOUNTS_DIR=.*$", "ACCOUNTS_DIR=" + accDirFwd);
                             cloned[w] = body;
                             wContents = cloned;
                             break;
@@ -1419,11 +1423,64 @@ function Get-AutoFarmPeerSyncInfo([string]$accName) {
             [void]$peers.Add($bn)
         }
     }
+    $accDirFwd = (([string]$AccountsRoot).Replace('\', '/').TrimEnd('/')) + "/"
     return @{
-        MyBox     = $accName
-        StaggerMs = ($idx * 1500)
-        PeerList  = ($peers -join ",")
+        MyBox       = $accName
+        BoxIndex    = $idx
+        BoxCount    = [Math]::Max(1, $sorted.Count)
+        StaggerMs   = ($idx * 1500)
+        PeerList    = ($peers -join ",")
+        AccountsDir = $accDirFwd
     }
+}
+
+$script:LastPeerClaimsSyncTick = 0
+function Sync-AutoFarmPeerClaimsFiles([bool]$Force = $false) {
+    try {
+        $nowTick = [Environment]::TickCount
+        if ((-not $Force) -and $script:LastPeerClaimsSyncTick -ne 0 -and ([Math]::Abs($nowTick - $script:LastPeerClaimsSyncTick) -lt 400)) {
+            return
+        }
+        $script:LastPeerClaimsSyncTick = $nowTick
+        $boxes = @(Get-AllAccountBoxNamesFast)
+        if ($boxes.Count -lt 2) { return }
+        $nowSec = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+        $claimsByBox = @{}
+        foreach ($bn in $boxes) {
+            $cPath = Join-Path $AccountsRoot "$bn\save\autofarm_claims.txt"
+            if ([System.IO.File]::Exists($cPath)) {
+                $validLines = New-Object System.Collections.Generic.List[string]
+                try {
+                    foreach ($ln in [System.IO.File]::ReadAllLines($cPath)) {
+                        if ([string]::IsNullOrWhiteSpace($ln)) { continue }
+                        $parts = $ln.Split('|')
+                        if ($parts.Count -ge 5) {
+                            $expVal = 0L
+                            if ([long]::TryParse($parts[4], [ref]$expVal) -and $expVal -gt $nowSec) {
+                                [void]$validLines.Add($ln)
+                            }
+                        }
+                    }
+                } catch {}
+                if ($validLines.Count -gt 0) {
+                    $claimsByBox[$bn] = $validLines
+                }
+            }
+        }
+        foreach ($bn in $boxes) {
+            $svDir = Join-Path $AccountsRoot "$bn\save"
+            if (-not [System.IO.Directory]::Exists($svDir)) { continue }
+            if (-not [System.IO.File]::Exists((Join-Path $svDir "autofarm.on"))) { continue }
+            $sb = New-Object System.Text.StringBuilder
+            foreach ($k in $claimsByBox.Keys) {
+                if ($k -ieq $bn) { continue }
+                foreach ($cl in $claimsByBox[$k]) {
+                    [void]$sb.Append($cl).Append("`n")
+                }
+            }
+            Set-AsciiFileIfChanged (Join-Path $svDir "autofarm_peer_claims.txt") ($sb.ToString())
+        }
+    } catch {}
 }
 
 function Enable-BoxDirectAutoFarmSave([string]$accName) {
@@ -1449,13 +1506,13 @@ function Enable-BoxDirectAutoFarmSave([string]$accName) {
         $flagFile = Join-Path $saveDir "autofarm.on"
         $allyFlag = Join-Path $saveDir "autofarm_alliance.on"
         $cfgFile  = Join-Path $saveDir "autofarm_cfg.txt"
-        $sig      = "$fFood|$fWood|$fStone|$fGold|$fAlliance|$tMode|$maxKm|$minRss|$($peerInfo.StaggerMs)|$($peerInfo.PeerList)"
+        $sig      = "$fFood|$fWood|$fStone|$fGold|$fAlliance|$tMode|$maxKm|$minRss|$($peerInfo.BoxIndex)|$($peerInfo.BoxCount)|$($peerInfo.StaggerMs)|$($peerInfo.PeerList)|$($peerInfo.AccountsDir)"
         if ($script:AutoFarmAppliedBoxes[$accName] -eq $sig -and ([System.IO.File]::Exists($flagFile) -eq $anyRes) -and ([System.IO.File]::Exists($allyFlag) -eq $fAlliance) -and [System.IO.File]::Exists($cfgFile)) {
             return $true
         }
 
         $fAllyVal = if ($fAlliance) { 1 } else { 0 }
-        $cfgBody = "MAX_KM=$maxKm`nMIN_RSS=$minRss`nFARM_ALLIANCE=$fAllyVal`nMY_BOX=$($peerInfo.MyBox)`nFARM_STAGGER_MS=$($peerInfo.StaggerMs)`nPEER_BOXES=$($peerInfo.PeerList)`n"
+        $cfgBody = "MAX_KM=$maxKm`nMIN_RSS=$minRss`nFARM_ALLIANCE=$fAllyVal`nMY_BOX=$($peerInfo.MyBox)`nBOX_INDEX=$($peerInfo.BoxIndex)`nBOX_COUNT=$($peerInfo.BoxCount)`nFARM_STAGGER_MS=$($peerInfo.StaggerMs)`nPEER_BOXES=$($peerInfo.PeerList)`nACCOUNTS_DIR=$($peerInfo.AccountsDir)`n"
         Set-AsciiFileIfChanged $cfgFile $cfgBody
 
         if ($anyRes) {
@@ -1502,7 +1559,7 @@ function Disable-BoxDirectAutoFarmSave([string]$accName) {
     $saveDir = Join-Path $AccountsRoot "$accName\save"
     if (-not [System.IO.Directory]::Exists($saveDir)) { return }
     [void]$script:AutoFarmAppliedBoxes.Remove($accName)
-    foreach ($fn in @("autofarm.on", "autofarm_alliance.on", "autofarm_territory.on", "autofarm_cfg.txt", "autofarm_claims.txt", "autofarm_r1.on", "autofarm_r2.on", "autofarm_r3.on", "autofarm_r4.on")) {
+    foreach ($fn in @("autofarm.on", "autofarm_alliance.on", "autofarm_territory.on", "autofarm_cfg.txt", "autofarm_claims.txt", "autofarm_peer_claims.txt", "autofarm_r1.on", "autofarm_r2.on", "autofarm_r3.on", "autofarm_r4.on")) {
         Remove-FlagFileIfExists (Join-Path $saveDir $fn)
     }
 }
@@ -2420,7 +2477,7 @@ function Build-RoKBoxFlagPlanForFeature {
                 $minRss = if ($script:FarmConfig -and $null -ne $script:FarmConfig.MinRssRemain -and [int]$script:FarmConfig.MinRssRemain -ge 0) { [int]$script:FarmConfig.MinRssRemain } else { 100 }
                 $fAllyVal = if ($fAlliance) { 1 } else { 0 }
                 $peerInfo = Get-AutoFarmPeerSyncInfo $BoxName
-                [void]$wPaths.Add("autofarm_cfg.txt"); [void]$wTexts.Add("MAX_KM=$maxKm`nMIN_RSS=$minRss`nFARM_ALLIANCE=$fAllyVal`nMY_BOX=$($peerInfo.MyBox)`nFARM_STAGGER_MS=$($peerInfo.StaggerMs)`nPEER_BOXES=$($peerInfo.PeerList)`n")
+                [void]$wPaths.Add("autofarm_cfg.txt"); [void]$wTexts.Add("MAX_KM=$maxKm`nMIN_RSS=$minRss`nFARM_ALLIANCE=$fAllyVal`nMY_BOX=$($peerInfo.MyBox)`nBOX_INDEX=$($peerInfo.BoxIndex)`nBOX_COUNT=$($peerInfo.BoxCount)`nFARM_STAGGER_MS=$($peerInfo.StaggerMs)`nPEER_BOXES=$($peerInfo.PeerList)`nACCOUNTS_DIR=$($peerInfo.AccountsDir)`n")
                 if ($fFood -or $fWood -or $fStone -or $fGold) { [void]$wPaths.Add("autofarm.on"); [void]$wTexts.Add("1") } else { [void]$dPaths.Add("autofarm.on") }
                 if ($fFood) { [void]$wPaths.Add("autofarm_r1.on"); [void]$wTexts.Add("1") } else { [void]$dPaths.Add("autofarm_r1.on") }
                 if ($fWood) { [void]$wPaths.Add("autofarm_r2.on"); [void]$wTexts.Add("1") } else { [void]$dPaths.Add("autofarm_r2.on") }
@@ -2429,7 +2486,7 @@ function Build-RoKBoxFlagPlanForFeature {
                 if ($fAlliance) { [void]$wPaths.Add("autofarm_alliance.on"); [void]$wTexts.Add("1") } else { [void]$dPaths.Add("autofarm_alliance.on") }
                 if ($tMode -eq 2) { [void]$wPaths.Add("autofarm_territory.on"); [void]$wTexts.Add("1") } else { [void]$dPaths.Add("autofarm_territory.on") }
             } else {
-                foreach ($ff in @("autofarm.on", "autofarm_alliance.on", "autofarm_territory.on", "autofarm_cfg.txt", "autofarm_claims.txt", "autofarm_r1.on", "autofarm_r2.on", "autofarm_r3.on", "autofarm_r4.on")) { [void]$dPaths.Add($ff) }
+                foreach ($ff in @("autofarm.on", "autofarm_alliance.on", "autofarm_territory.on", "autofarm_cfg.txt", "autofarm_claims.txt", "autofarm_peer_claims.txt", "autofarm_r1.on", "autofarm_r2.on", "autofarm_r3.on", "autofarm_r4.on")) { [void]$dPaths.Add($ff) }
             }
         }
         if ($doAll -or $effFeat -ieq "Harvest" -or $effFeat -ieq "FarmHarvest") {

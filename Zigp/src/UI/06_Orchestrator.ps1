@@ -256,6 +256,9 @@ function Invoke-BoxAutomationSteps([string]$acc, [bool]$forceImmediate = $false)
         }
     }
     if ($st.Farm -or $st.Harvest) {
+        if ($st.Farm -and (Get-Command Sync-AutoFarmPeerClaimsFiles -ErrorAction SilentlyContinue)) {
+            Sync-AutoFarmPeerClaimsFiles
+        }
         if (Get-Command Invoke-AutoFarmHarvestStepForBox -ErrorAction SilentlyContinue) {
             Invoke-AutoFarmHarvestStepForBox $acc $forceImmediate
         } else {
