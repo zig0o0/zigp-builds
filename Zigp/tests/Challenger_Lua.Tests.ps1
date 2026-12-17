@@ -19,7 +19,8 @@ Describe "Challenger Shard 2: Lua Bytecode Bounds, RoK K30 String Encoding & VM 
 import struct, sys, zipfile
 
 BUNDLE = sys.argv[1]
-K26 = bytes.fromhex("1f5c48540d224f5f0a3b111c252f60390d1d1b301f2b613b4716")
+K30 = bytes.fromhex("1f5c48540d224f5f0a3b111c252f60390d1d1b301f2b613b47164e560e23")
+K26 = K30[:26]
 OP_MAP = {
     7: "CLOSURE", 8: "CLOSE", 9: "SETLIST", 10: "TFORLOOP",
     11: "FORPREP", 12: "FORLOOP", 13: "RETURN", 14: "NEWTABLE",
@@ -65,7 +66,7 @@ def parse_ls(data, dual_split=None, dual_key2=None):
         n = rd_rok_u32() if el else rd_u32()
         if n == 0: return ""
         b = dec[pos:pos+n-1]; assert dec[pos+n-1] == 0; pos += n
-        if ec: b = bytes(unxor_byte(b[i], K26[i % 26]) for i in range(len(b)))
+        if ec and len(b) <= 30: b = bytes(unxor_byte(b[i], K30[i]) for i in range(len(b)))
         return b.decode("latin1")
     def rd_proto(depth=0, path="0"):
         nonlocal pos
@@ -168,10 +169,10 @@ def check_bounds(p):
 
 with zipfile.ZipFile(BUNDLE) as z:
     for ed in ("global", "vn"):
-        for fn in ("RssSearchHandler.ls", "UIObjectAllUITroopsManage.ls", "WorldMapHandler.ls"):
+        for fn in ("RssSearchHandler.ls", "WorldMapHandler.ls"):
             blob = z.read(f"{ed}/{fn}")
             assert (len(blob) - 1) % 16 not in (1, 2, 3), f"{ed}/{fn} unsafe SIMD tail {(len(blob)-1)%16}"
-        for fn in ("RssSearchHandler.ls", "UIObjectAllUITroopsManage.ls"):
+        for fn in ("RssSearchHandler.ls",):
             protos = parse_ls(z.read(f"{ed}/{fn}"))
             for p in protos:
                 errs = check_bounds(p)
@@ -187,24 +188,26 @@ print("SHARD2_BYTECODE_OK")
         (($out -join "`n") -match 'SHARD2_BYTECODE_OK') | Should Be $true
     }
 
-    It "REG-BUG1: RssSearchHandler.ls alliance mine buildProgress.remain > 0 MUST NOT be skipped in global & vn" {
+    It "R1-PROBE: RssSearchHandler.ls dispatch proto dynamically contains built-in troop-adjustment constants (1.01, Troops_Load, GetHeroBuffValue, LoadRaito, GetRssLoadRatio/GetGatherTileConfig) in global & vn" {
         $py = @'
 import struct, sys, zipfile
 
 BUNDLE = sys.argv[1]
-K26 = bytes.fromhex("1f5c48540d224f5f0a3b111c252f60390d1d1b301f2b613b4716")
+K30 = bytes.fromhex("1f5c48540d224f5f0a3b111c252f60390d1d1b301f2b613b47164e560e23")
+K26 = K30[:26]
 
 def unxor_byte(b, k): return b if (b == 0 or b == k) else (b ^ k)
 def rok_u32(dec, pos):
     return (unxor_byte(dec[pos],0x1f)|(unxor_byte(dec[pos+1],0x5c)<<8)|
             (unxor_byte(dec[pos+2],0x1f)<<16)|(unxor_byte(dec[pos+3],0x5c)<<24))
 
-def load_0234(data):
+def load_protos(data):
     key = data[1] ^ ord("L")
     dec = bytearray(data[1:])
     for i in range(len(dec) & ~15): dec[i] ^= key
     dec = bytes(dec)
     pos = 11
+    protos = []
     def rd_u32():
         nonlocal pos; v = struct.unpack_from("<I", dec, pos)[0]; pos += 4; return v
     def rd_rok_u32():
@@ -214,7 +217,8 @@ def load_0234(data):
         n = rd_rok_u32() if el else rd_u32()
         if n == 0: return ""
         b = dec[pos:pos+n-1]; pos += n
-        if ec: b = bytes(unxor_byte(b[i], K26[i%26]) for i in range(len(b)))
+        if ec and len(b) <= 30:
+            b = bytes(unxor_byte(b[i], K30[i]) for i in range(len(b)))
         return b.decode("latin1")
     def rd_proto(depth=0, path="0"):
         nonlocal pos
@@ -222,108 +226,17 @@ def load_0234(data):
         nc = rd_rok_u32()
         code = list(struct.unpack_from(f"<{nc}I", dec, pos)); pos += nc*4
         nk = rd_rok_u32()
-        consts = []
-        for _ in range(nk):
-            t = unxor_byte(dec[pos], 0x1f); pos += 1
-            if t == 0: consts.append(None)
-            elif t == 1: consts.append(dec[pos]!=0); pos += 1
-            elif t == 3:
-                raw = bytes(unxor_byte(dec[pos+j], K26[j]) for j in range(8))
-                consts.append(struct.unpack("<d", raw)[0]); pos += 8
-            elif t == 4: consts.append(rd_str(True, True))
-        np = rd_rok_u32()
-        children = [rd_proto(depth+1, f"{path}.{i}") for i in range(np)]
-        nl_raw = struct.unpack_from("<I", dec, pos)[0]; nl_rok = rok_u32(dec, pos)
-        if nl_raw == 0: nl=0; dbg=True; pos+=4
-        elif nl_rok == nc: nl=nl_rok; dbg=True; pos+=4
-        elif nl_raw == nc: nl=nl_raw; dbg=False; pos+=4
-        else: nl=nl_rok; dbg=True; pos+=4
-        pos += nl*4
-        nloc = rd_rok_u32() if dbg else rd_u32()
-        for _ in range(nloc): rd_str(dbg,dbg); pos += 8
-        nup = rd_rok_u32() if dbg else rd_u32()
-        for _ in range(nup): rd_str(dbg,dbg)
-        return {"path": path, "code": code, "consts": consts, "children": children}
-    root = rd_proto()
-    return root["children"][23]["children"][4]
-
-failures = []
-with zipfile.ZipFile(BUNDLE) as z:
-    for ed in ("global", "vn"):
-        p = load_0234(z.read(f"{ed}/RssSearchHandler.ls"))
-        # Locate the buildProgress.remain comparison right after loading 'remain'
-        # Buggy instruction at pc=333 is OP_LT(38) A=1 B=K(0.0) C=R(25), followed by JMP -> 546 (skip mine!)
-        # For '0 < remain' to pass (not jump), A MUST be 0 (or OP_LE A=1 remain <= 0).
-        w333 = p["code"][333]
-        op = w333 & 0x3F
-        A = (w333 >> 6) & 0xFF
-        B = (w333 >> 23) & 0x1FF
-        C = (w333 >> 14) & 0x1FF
-        # Confirm we are inspecting the exact 'remain' guard (B is const 0.0)
-        assert (B & 0x100) and p["consts"][B & 0xFF] == 0.0, f"{ed} unexpected instruction at pc=333: op={op} A={A} B={B} C={C}"
-        if op == 38 and A == 1:
-            failures.append(f"{ed}/RssSearchHandler.ls 0.23.4@333 has inverted OP_LT A=1 (0 < bp.remain jumps to skip active mines!)")
-
-if failures:
-    print("\n".join(failures))
-    sys.exit(1)
-print("BUG1_PASS")
-'@
-        $pyPath = Join-Path $script:WorkDir "reg_bug1.py"
-        [System.IO.File]::WriteAllText($pyPath, $py, (New-Object System.Text.UTF8Encoding($false)))
-        $out = & python $pyPath $script:BundleZip 2>&1
-        if ($LASTEXITCODE -ne 0) { throw ($out -join "`n") }
-        (($out -join "`n") -match 'BUG1_PASS') | Should Be $true
-    }
-
-    It "REG-BUG2: RssSearchHandler.ls strings len 27..30 MUST use RoK K30 key (not modulo K26) so cfg regex and GetResTypeByAllianceMineType decode cleanly" {
-        $py = @'
-import struct, sys, zipfile
-
-BUNDLE = sys.argv[1]
-# Real RoK 30-byte string key verified against untouched TrainingHandler.ls & GameRoot.ls & RssSearchHandler 0.25/0.27
-K30 = bytes.fromhex("1f5c48540d224f5f0a3b111c252f60390d1d1b301f2b613b47164e560e23")
-
-def unxor_byte(b, k): return b if (b == 0 or b == k) else (b ^ k)
-def rok_u32(dec, pos):
-    return (unxor_byte(dec[pos],0x1f)|(unxor_byte(dec[pos+1],0x5c)<<8)|
-            (unxor_byte(dec[pos+2],0x1f)<<16)|(unxor_byte(dec[pos+3],0x5c)<<24))
-
-def decode_rok_string(raw_b):
-    if len(raw_b) <= 30:
-        return bytes(unxor_byte(raw_b[i], K30[i]) for i in range(len(raw_b))).decode("latin1")
-    return raw_b.decode("latin1")
-
-def collect_strings_k30(data):
-    key = data[1] ^ ord("L")
-    dec = bytearray(data[1:])
-    for i in range(len(dec) & ~15): dec[i] ^= key
-    dec = bytes(dec)
-    pos = 11
-    out = {}
-    def rd_u32():
-        nonlocal pos; v = struct.unpack_from("<I", dec, pos)[0]; pos += 4; return v
-    def rd_rok_u32():
-        nonlocal pos; v = rok_u32(dec, pos); pos += 4; return v
-    def rd_str(el, ec):
-        nonlocal pos
-        n = rd_rok_u32() if el else rd_u32()
-        if n == 0: return ""
-        b = dec[pos:pos+n-1]; pos += n
-        return decode_rok_string(b) if ec else b.decode("latin1")
-    def rd_proto(depth=0, path="0"):
-        nonlocal pos
-        rd_str(depth>0, depth>0); rd_u32(); rd_u32(); pos += 4
-        nc = rd_rok_u32(); pos += nc*4
-        nk = rd_rok_u32()
         strs = []
+        nums = []
         for _ in range(nk):
             t = unxor_byte(dec[pos], 0x1f); pos += 1
             if t == 0: pass
             elif t == 1: pos += 1
-            elif t == 3: pos += 8
+            elif t == 3:
+                raw = bytes(unxor_byte(dec[pos+j], K26[j]) for j in range(8))
+                nums.append(struct.unpack("<d", raw)[0]); pos += 8
             elif t == 4: strs.append(rd_str(True, True))
-        out[path] = strs
+            else: raise ValueError(f"Bad tag {t}")
         np = rd_rok_u32()
         for i in range(np): rd_proto(depth+1, f"{path}.{i}")
         nl_raw = struct.unpack_from("<I", dec, pos)[0]; nl_rok = rok_u32(dec, pos)
@@ -336,20 +249,118 @@ def collect_strings_k30(data):
         for _ in range(nloc): rd_str(dbg,dbg); pos += 8
         nup = rd_rok_u32() if dbg else rd_u32()
         for _ in range(nup): rd_str(dbg,dbg)
+        protos.append({"path": path, "code": code, "strings": strs, "numbers": nums})
     rd_proto()
-    return out
+    assert pos == len(dec), f"Unconsumed bytes: {pos} != {len(dec)}"
+    return protos
 
 failures = []
 with zipfile.ZipFile(BUNDLE) as z:
     for ed in ("global", "vn"):
-        strs_by_proto = collect_strings_k30(z.read(f"{ed}/RssSearchHandler.ls"))
-        for path in ("0.23.2", "0.23.4", "0.24", "0.24.1", "0.25"):
-            if "^%s*([%w_]+)%s*=%s*(.-)%s*$" not in strs_by_proto[path]:
-                bad = [s for s in strs_by_proto[path] if "([%w_]+)" in s]
-                failures.append(f"{ed}/RssSearchHandler.ls {path}: K30 decoded pattern as {bad!r} instead of '^%s*([%w_]+)%s*=%s*(.-)%s*$'")
-        if "GetResTypeByAllianceMineType" not in strs_by_proto["0.23.4"]:
-            bad = [s for s in strs_by_proto["0.23.4"] if "GetResTypeByAllianceMine" in s]
-            failures.append(f"{ed}/RssSearchHandler.ls 0.23.4: K30 decoded method as {bad!r} instead of 'GetResTypeByAllianceMineType'")
+        protos = load_protos(z.read(f"{ed}/RssSearchHandler.ls"))
+        dispatch_protos = [p for p in protos if "DispatchTroopReq" in p["strings"] and "AutoFogFarm" in p["strings"]]
+        if len(dispatch_protos) != 1:
+            failures.append(f"{ed}/RssSearchHandler.ls: expected 1 dispatch proto, found {len(dispatch_protos)}")
+            continue
+        dp = dispatch_protos[0]
+        if not any(abs(n - 1.01) < 1e-6 for n in dp["numbers"]):
+            failures.append(f"{ed}/RssSearchHandler.ls {dp['path']}: missing numeric constant 1.01")
+        for req_s in ("Troops_Load", "GetHeroBuffValue", "LoadRaito"):
+            if req_s not in dp["strings"]:
+                failures.append(f"{ed}/RssSearchHandler.ls {dp['path']}: missing string constant '{req_s}'")
+        if "GetRssLoadRatio" not in dp["strings"] and "GetGatherTileConfig" not in dp["strings"]:
+            failures.append(f"{ed}/RssSearchHandler.ls {dp['path']}: missing GetRssLoadRatio/GetGatherTileConfig")
+
+if failures:
+    print("\n".join(failures))
+    sys.exit(1)
+print("R1_PROBE_PASS")
+'@
+        $pyPath = Join-Path $script:WorkDir "r1_probe.py"
+        [System.IO.File]::WriteAllText($pyPath, $py, (New-Object System.Text.UTF8Encoding($false)))
+        $out = & python $pyPath $script:BundleZip 2>&1
+        if ($LASTEXITCODE -ne 0) { throw ($out -join "`n") }
+        (($out -join "`n") -match 'R1_PROBE_PASS') | Should Be $true
+    }
+
+    It "REG-BUG2: RssSearchHandler.ls dynamically decodes all K30 string constants <= 30 bytes cleanly (including cfg regex) across global & vn" {
+        $py = @'
+import struct, sys, zipfile
+
+BUNDLE = sys.argv[1]
+K30 = bytes.fromhex("1f5c48540d224f5f0a3b111c252f60390d1d1b301f2b613b47164e560e23")
+
+def unxor_byte(b, k): return b if (b == 0 or b == k) else (b ^ k)
+def rok_u32(dec, pos):
+    return (unxor_byte(dec[pos],0x1f)|(unxor_byte(dec[pos+1],0x5c)<<8)|
+            (unxor_byte(dec[pos+2],0x1f)<<16)|(unxor_byte(dec[pos+3],0x5c)<<24))
+
+def collect_strings_k30(data):
+    key = data[1] ^ ord("L")
+    dec = bytearray(data[1:])
+    for i in range(len(dec) & ~15): dec[i] ^= key
+    dec = bytes(dec)
+    pos = 11
+    out = {}
+    bad_k30 = []
+    def rd_u32():
+        nonlocal pos; v = struct.unpack_from("<I", dec, pos)[0]; pos += 4; return v
+    def rd_rok_u32():
+        nonlocal pos; v = rok_u32(dec, pos); pos += 4; return v
+    def rd_str(el, ec, path):
+        nonlocal pos
+        n = rd_rok_u32() if el else rd_u32()
+        if n == 0: return ""
+        b = dec[pos:pos+n-1]; pos += n
+        if ec and len(b) <= 30:
+            dec_b = bytes(unxor_byte(b[i], K30[i]) for i in range(len(b)))
+            if any((c < 32 and c not in (9, 10, 13)) or c >= 127 for c in dec_b):
+                bad_k30.append((path, dec_b))
+            return dec_b.decode("latin1")
+        return b.decode("latin1")
+    def rd_proto(depth=0, path="0"):
+        nonlocal pos
+        rd_str(depth>0, depth>0, path); rd_u32(); rd_u32(); pos += 4
+        nc = rd_rok_u32(); pos += nc*4
+        nk = rd_rok_u32()
+        strs = []
+        for _ in range(nk):
+            t = unxor_byte(dec[pos], 0x1f); pos += 1
+            if t == 0: pass
+            elif t == 1: pos += 1
+            elif t == 3: pos += 8
+            elif t == 4: strs.append(rd_str(True, True, path))
+            else: raise ValueError(f"Bad tag {t}")
+        out[path] = strs
+        np = rd_rok_u32()
+        for i in range(np): rd_proto(depth+1, f"{path}.{i}")
+        nl_raw = struct.unpack_from("<I", dec, pos)[0]; nl_rok = rok_u32(dec, pos)
+        if nl_raw == 0: nl=0; dbg=True; pos+=4
+        elif nl_rok == nc: nl=nl_rok; dbg=True; pos+=4
+        elif nl_raw == nc: nl=nl_raw; dbg=False; pos+=4
+        else: nl=nl_rok; dbg=True; pos+=4
+        pos += nl*4
+        nloc = rd_rok_u32() if dbg else rd_u32()
+        for _ in range(nloc): rd_str(dbg,dbg,path); pos += 8
+        nup = rd_rok_u32() if dbg else rd_u32()
+        for _ in range(nup): rd_str(dbg,dbg,path)
+    rd_proto()
+    assert pos == len(dec), f"Unconsumed bytes: {pos} != {len(dec)}"
+    return out, bad_k30
+
+failures = []
+cfg_pattern = "^%s*([%w_]+)%s*=%s*(.-)%s*$"
+with zipfile.ZipFile(BUNDLE) as z:
+    for ed in ("global", "vn"):
+        strs_by_proto, bad_k30 = collect_strings_k30(z.read(f"{ed}/RssSearchHandler.ls"))
+        if bad_k30:
+            failures.append(f"{ed}/RssSearchHandler.ls: invalid K30 decoded bytes in {bad_k30[:3]!r}")
+        matching_protos = [p for p, s_list in strs_by_proto.items() if cfg_pattern in s_list]
+        if len(matching_protos) < 3:
+            failures.append(f"{ed}/RssSearchHandler.ls: expected >=3 protos with cleanly K30-decoded cfg regex, found {matching_protos}")
+        corrupt = [(p, s) for p, s_list in strs_by_proto.items() for s in s_list if "([%w_]+)" in s and s != cfg_pattern]
+        if corrupt:
+            failures.append(f"{ed}/RssSearchHandler.ls: corrupted cfg regex variants {corrupt!r}")
 
 if failures:
     print("\n".join(failures))

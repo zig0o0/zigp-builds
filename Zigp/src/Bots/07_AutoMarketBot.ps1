@@ -510,7 +510,7 @@ function Get-ActiveRssOrdersList {
             Load-RssOrdersFromDisk
         }
         if ($null -eq $script:RssOrdersList) {
-            $script:RssOrdersList = New-Object System.Collections.ArrayList
+            $script:RssOrdersList = New-Object System.Collections.Generic.List[object]
         }
     }
     return ,$script:RssOrdersList
@@ -578,7 +578,7 @@ function Get-ActiveOrderBoxConflict {
     }
     if ($wanted.Count -eq 0) { return @() }
 
-    $conflicts = New-Object System.Collections.ArrayList
+    $conflicts = New-Object System.Collections.Generic.List[object]
     $orders = Get-ActiveRssOrdersList
     foreach ($ord in @($orders)) {
         if ($null -eq $ord -or [string]$ord.Status -ne "ACTIVE") { continue }
@@ -722,7 +722,7 @@ function Resolve-ActiveOrderBoxConflicts {
     $nowStr = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
     foreach ($c in $conflicts) {
         $oldOrd = $c.Order
-        $listDetails = New-Object System.Collections.ArrayList
+        $listDetails = New-Object System.Collections.Generic.List[object]
         $byBox = @{}
         if ($null -ne $oldOrd.PerBoxDetails) {
             foreach ($bp in @($oldOrd.PerBoxDetails)) {
@@ -927,7 +927,7 @@ function Start-RssOrderExecution {
     Sync-OrderRecordInRssOrdersList $Order
 
     $existingByBox = @{}
-    $preservedNonSelected = New-Object System.Collections.ArrayList
+    $preservedNonSelected = New-Object System.Collections.Generic.List[object]
     if ($null -ne $Order.PerBoxDetails) {
         foreach ($bp in @($Order.PerBoxDetails)) {
             if ($null -eq $bp -or (-not $bp.Box)) { continue }
@@ -996,7 +996,7 @@ function Start-RssOrderExecution {
         }
     }
 
-    $newDetails = New-Object System.Collections.ArrayList
+    $newDetails = New-Object System.Collections.Generic.List[object]
     $nBoxes = $boxArray.Count
     foreach ($bn in $boxArray) {
         $bk = $bn.ToLowerInvariant()
@@ -1219,7 +1219,7 @@ function Invoke-OrderDeliveryLogPollStep {
             if ($seenCand.Add($bn)) { [void]$candBoxes.Add($bn) }
             $bk = $bn.ToLowerInvariant()
             if (-not $boxToOrders.ContainsKey($bk)) {
-                $boxToOrders[$bk] = New-Object System.Collections.ArrayList
+                $boxToOrders[$bk] = New-Object System.Collections.Generic.List[object]
             }
             [void]$boxToOrders[$bk].Add($ord)
         }

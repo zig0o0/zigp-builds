@@ -226,40 +226,17 @@ public static class RoKFlagSyncNative {
                 }
             }
             var boxList = new List<string>();
-            var allPeerSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            var allPeerList = new List<string>();
-            if (!string.IsNullOrEmpty(accountsRoot) && Directory.Exists(accountsRoot)) {
+            if (explicitBoxNames != null && explicitBoxNames.Length > 0) {
+                foreach (string eb in explicitBoxNames) {
+                    if (!string.IsNullOrEmpty(eb)) boxList.Add(eb);
+                }
+            } else if (!string.IsNullOrEmpty(accountsRoot) && Directory.Exists(accountsRoot)) {
                 try {
                     foreach (string dir in Directory.GetDirectories(accountsRoot)) {
                         string nm = Path.GetFileName(dir);
-                        if (!string.IsNullOrEmpty(nm) && allPeerSet.Add(nm)) allPeerList.Add(nm);
+                        if (!string.IsNullOrEmpty(nm)) boxList.Add(nm);
                     }
                 } catch {}
-            }
-            if (explicitBoxNames != null && explicitBoxNames.Length > 0) {
-                foreach (string eb in explicitBoxNames) {
-                    if (!string.IsNullOrEmpty(eb)) {
-                        boxList.Add(eb);
-                        if (allPeerSet.Add(eb)) allPeerList.Add(eb);
-                    }
-                }
-            } else {
-                boxList.AddRange(allPeerList);
-            }
-            Comparison<string> boxSort = delegate(string a, string b) {
-                int na = 999999, nb = 999999;
-                var ma = System.Text.RegularExpressions.Regex.Match(a ?? "", @"(\d+)$");
-                var mb = System.Text.RegularExpressions.Regex.Match(b ?? "", @"(\d+)$");
-                if (ma.Success) int.TryParse(ma.Groups[1].Value, out na);
-                if (mb.Success) int.TryParse(mb.Groups[1].Value, out nb);
-                int cmp = na.CompareTo(nb);
-                return cmp != 0 ? cmp : StringComparer.OrdinalIgnoreCase.Compare(a, b);
-            };
-            allPeerList.Sort(boxSort);
-            boxList.Sort(boxSort);
-            var globalIdxByBox = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
-            for (int gi = 0; gi < allPeerList.Count; gi++) {
-                globalIdxByBox[allPeerList[gi]] = gi;
             }
             var plans = new BoxFlagPlan[boxList.Count];
             for (int i = 0; i < boxList.Count; i++) {
@@ -272,31 +249,7 @@ public static class RoKFlagSyncNative {
                 bp.SaveDir = Path.Combine(Path.Combine(accountsRoot ?? "", bn), "save");
                 bp.IsPureManual = isMan;
                 bp.WriteRelPaths = src.WriteRelPaths;
-                string[] wContents = src.WriteAsciiContents;
-                if (src.WriteRelPaths != null && wContents != null) {
-                    for (int w = 0; w < src.WriteRelPaths.Length && w < wContents.Length; w++) {
-                        if (string.Equals(src.WriteRelPaths[w], "autofarm_cfg.txt", StringComparison.OrdinalIgnoreCase) && wContents[w] != null) {
-                            string[] cloned = (string[])wContents.Clone();
-                            var peers = new List<string>(allPeerList.Count);
-                            for (int pi = 0; pi < allPeerList.Count; pi++) {
-                                if (!string.Equals(allPeerList[pi], bn, StringComparison.OrdinalIgnoreCase)) peers.Add(allPeerList[pi]);
-                            }
-                            int gIdx = globalIdxByBox.ContainsKey(bn) ? globalIdxByBox[bn] : i;
-                            string accDirFwd = ((accountsRoot ?? "").Replace('\\', '/').TrimEnd('/')) + "/";
-                            string body = cloned[w];
-                            body = System.Text.RegularExpressions.Regex.Replace(body, @"(?m)^MY_BOX=.*$", "MY_BOX=" + bn);
-                            body = System.Text.RegularExpressions.Regex.Replace(body, @"(?m)^BOX_INDEX=.*$", "BOX_INDEX=" + gIdx);
-                            body = System.Text.RegularExpressions.Regex.Replace(body, @"(?m)^BOX_COUNT=.*$", "BOX_COUNT=" + Math.Max(1, allPeerList.Count));
-                            body = System.Text.RegularExpressions.Regex.Replace(body, @"(?m)^FARM_STAGGER_MS=.*$", "FARM_STAGGER_MS=" + (gIdx * 1500));
-                            body = System.Text.RegularExpressions.Regex.Replace(body, @"(?m)^PEER_BOXES=.*$", "PEER_BOXES=" + string.Join(",", peers.ToArray()));
-                            body = System.Text.RegularExpressions.Regex.Replace(body, @"(?m)^ACCOUNTS_DIR=.*$", "ACCOUNTS_DIR=" + accDirFwd);
-                            cloned[w] = body;
-                            wContents = cloned;
-                            break;
-                        }
-                    }
-                }
-                bp.WriteAsciiContents = wContents;
+                bp.WriteAsciiContents = src.WriteAsciiContents;
                 bp.WriteBinRelPaths = src.WriteBinRelPaths;
                 bp.WriteBinaryContents = src.WriteBinaryContents;
                 bp.DeleteRelPaths = src.DeleteRelPaths;
@@ -1407,82 +1360,6 @@ function Disable-AllBoxesAutoFog {
     }
 }
 
-function Get-AutoFarmPeerSyncInfo([string]$accName) {
-    $allBoxes = @(Get-AllAccountBoxNamesFast)
-    if ($allBoxes.Count -eq 0 -and $accName) { $allBoxes = @($accName) }
-    $sorted = @($allBoxes | Where-Object { $_ } | Sort-Object {
-        if ($_ -match '(\d+)$') { [int]$matches[1] } else { 999999 }
-    }, { $_ })
-    $idx = 0
-    $peers = New-Object System.Collections.Generic.List[string]
-    for ($i = 0; $i -lt $sorted.Count; $i++) {
-        $bn = [string]$sorted[$i]
-        if ($bn -ieq $accName) {
-            $idx = $i
-        } else {
-            [void]$peers.Add($bn)
-        }
-    }
-    $accDirFwd = (([string]$AccountsRoot).Replace('\', '/').TrimEnd('/')) + "/"
-    return @{
-        MyBox       = $accName
-        BoxIndex    = $idx
-        BoxCount    = [Math]::Max(1, $sorted.Count)
-        StaggerMs   = ($idx * 1500)
-        PeerList    = ($peers -join ",")
-        AccountsDir = $accDirFwd
-    }
-}
-
-$script:LastPeerClaimsSyncTick = 0
-function Sync-AutoFarmPeerClaimsFiles([bool]$Force = $false) {
-    try {
-        $nowTick = [Environment]::TickCount
-        if ((-not $Force) -and $script:LastPeerClaimsSyncTick -ne 0 -and ([Math]::Abs($nowTick - $script:LastPeerClaimsSyncTick) -lt 400)) {
-            return
-        }
-        $script:LastPeerClaimsSyncTick = $nowTick
-        $boxes = @(Get-AllAccountBoxNamesFast)
-        if ($boxes.Count -lt 2) { return }
-        $nowSec = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
-        $claimsByBox = @{}
-        foreach ($bn in $boxes) {
-            $cPath = Join-Path $AccountsRoot "$bn\save\autofarm_claims.txt"
-            if ([System.IO.File]::Exists($cPath)) {
-                $validLines = New-Object System.Collections.Generic.List[string]
-                try {
-                    foreach ($ln in [System.IO.File]::ReadAllLines($cPath)) {
-                        if ([string]::IsNullOrWhiteSpace($ln)) { continue }
-                        $parts = $ln.Split('|')
-                        if ($parts.Count -ge 5) {
-                            $expVal = 0L
-                            if ([long]::TryParse($parts[4], [ref]$expVal) -and $expVal -gt $nowSec) {
-                                [void]$validLines.Add($ln)
-                            }
-                        }
-                    }
-                } catch {}
-                if ($validLines.Count -gt 0) {
-                    $claimsByBox[$bn] = $validLines
-                }
-            }
-        }
-        foreach ($bn in $boxes) {
-            $svDir = Join-Path $AccountsRoot "$bn\save"
-            if (-not [System.IO.Directory]::Exists($svDir)) { continue }
-            if (-not [System.IO.File]::Exists((Join-Path $svDir "autofarm.on"))) { continue }
-            $sb = New-Object System.Text.StringBuilder
-            foreach ($k in $claimsByBox.Keys) {
-                if ($k -ieq $bn) { continue }
-                foreach ($cl in $claimsByBox[$k]) {
-                    [void]$sb.Append($cl).Append("`n")
-                }
-            }
-            Set-AsciiFileIfChanged (Join-Path $svDir "autofarm_peer_claims.txt") ($sb.ToString())
-        }
-    } catch {}
-}
-
 function Enable-BoxDirectAutoFarmSave([string]$accName) {
     if (Test-IsBoxPureManualMode $accName) {
         Disable-BoxDirectAutoFarmSave $accName
@@ -1500,20 +1377,25 @@ function Enable-BoxDirectAutoFarmSave([string]$accName) {
         $tMode     = if ($script:FarmConfig -and $null -ne $script:FarmConfig.TerritoryMode)   { [int]$script:FarmConfig.TerritoryMode }    else { 1 }
         $maxKm     = if ($script:FarmConfig -and $null -ne $script:FarmConfig.MaxDistKm -and [int]$script:FarmConfig.MaxDistKm -gt 0) { [int]$script:FarmConfig.MaxDistKm } else { 50 }
         $minRss    = if ($script:FarmConfig -and $null -ne $script:FarmConfig.MinRssRemain -and [int]$script:FarmConfig.MinRssRemain -ge 0) { [int]$script:FarmConfig.MinRssRemain } else { 100 }
-        $peerInfo  = Get-AutoFarmPeerSyncInfo $accName
 
         $anyRes   = ($fFood -or $fWood -or $fStone -or $fGold)
         $flagFile = Join-Path $saveDir "autofarm.on"
         $allyFlag = Join-Path $saveDir "autofarm_alliance.on"
         $cfgFile  = Join-Path $saveDir "autofarm_cfg.txt"
-        $sig      = "$fFood|$fWood|$fStone|$fGold|$fAlliance|$tMode|$maxKm|$minRss|$($peerInfo.BoxIndex)|$($peerInfo.BoxCount)|$($peerInfo.StaggerMs)|$($peerInfo.PeerList)|$($peerInfo.AccountsDir)"
+        $sig      = "$fFood|$fWood|$fStone|$fGold|$fAlliance|$tMode|$maxKm|$minRss"
         if ($script:AutoFarmAppliedBoxes[$accName] -eq $sig -and ([System.IO.File]::Exists($flagFile) -eq $anyRes) -and ([System.IO.File]::Exists($allyFlag) -eq $fAlliance) -and [System.IO.File]::Exists($cfgFile)) {
             return $true
         }
 
         $fAllyVal = if ($fAlliance) { 1 } else { 0 }
-        $cfgBody = "MAX_KM=$maxKm`nMIN_RSS=$minRss`nFARM_ALLIANCE=$fAllyVal`nMY_BOX=$($peerInfo.MyBox)`nBOX_INDEX=$($peerInfo.BoxIndex)`nBOX_COUNT=$($peerInfo.BoxCount)`nFARM_STAGGER_MS=$($peerInfo.StaggerMs)`nPEER_BOXES=$($peerInfo.PeerList)`nACCOUNTS_DIR=$($peerInfo.AccountsDir)`n"
+        $cfgBody = "MAX_KM=$maxKm`nMIN_RSS=$minRss`nFARM_ALLIANCE=$fAllyVal`n"
         Set-AsciiFileIfChanged $cfgFile $cfgBody
+
+        if ($anyRes) {
+            Set-AsciiFileIfChanged $flagFile "1"
+        } else {
+            Remove-FlagFileIfExists $flagFile
+        }
 
         $resFlags = @(
             @{ Index = 1; Enabled = $fFood },
@@ -1542,12 +1424,6 @@ function Enable-BoxDirectAutoFarmSave([string]$accName) {
         } else {
             Remove-FlagFileIfExists $terrFlag
         }
-
-        if ($anyRes) {
-            Set-AsciiFileIfChanged $flagFile "1"
-        } else {
-            Remove-FlagFileIfExists $flagFile
-        }
         $script:AutoFarmAppliedBoxes[$accName] = $sig
         return $true
     } catch {
@@ -1559,7 +1435,7 @@ function Disable-BoxDirectAutoFarmSave([string]$accName) {
     $saveDir = Join-Path $AccountsRoot "$accName\save"
     if (-not [System.IO.Directory]::Exists($saveDir)) { return }
     [void]$script:AutoFarmAppliedBoxes.Remove($accName)
-    foreach ($fn in @("autofarm.on", "autofarm_alliance.on", "autofarm_territory.on", "autofarm_cfg.txt", "autofarm_claims.txt", "autofarm_peer_claims.txt", "autofarm_r1.on", "autofarm_r2.on", "autofarm_r3.on", "autofarm_r4.on")) {
+    foreach ($fn in @("autofarm.on", "autofarm_alliance.on", "autofarm_territory.on", "autofarm_cfg.txt", "autofarm_r1.on", "autofarm_r2.on", "autofarm_r3.on", "autofarm_r4.on")) {
         Remove-FlagFileIfExists (Join-Path $saveDir $fn)
     }
 }
@@ -2275,34 +2151,6 @@ function Sync-BoxAllAutomationFlags {
     if ($st.Use)    { [void](Enable-BoxDirectAutoUseSave $accName) }    else { Disable-BoxDirectAutoUseSave $accName }
     if ($st.Event)  { [void](Enable-BoxDirectAutoEventSave $accName) }  else { Disable-BoxDirectAutoEventSave $accName }
 
-    if (Get-Command Test-IsBoxAssignedToActiveOrder -ErrorAction SilentlyContinue) {
-        $hasActiveOrd = $false
-        try { $hasActiveOrd = [bool](Test-IsBoxAssignedToActiveOrder $accName) } catch { $hasActiveOrd = $false }
-        if (-not $hasActiveOrd) {
-            Disable-BoxDirectAutoOrderSave $accName
-        } elseif (Get-Command Get-ActiveOrderForBox -ErrorAction SilentlyContinue) {
-            try {
-                $actOrdSync = Get-ActiveOrderForBox $accName
-                if ($null -ne $actOrdSync) {
-                    $saveDirOrdChk = Join-Path $AccountsRoot "$accName\save"
-                    $onOrdChk  = Join-Path $saveDirOrdChk "autoorder.on"
-                    $cfgOrdChk = Join-Path $saveDirOrdChk "autoorder_cfg.txt"
-                    if ((-not [System.IO.File]::Exists($onOrdChk)) -or (-not [System.IO.File]::Exists($cfgOrdChk))) {
-                        $bpMatch = $null
-                        if ($actOrdSync.PerBoxDetails) {
-                            foreach ($bpItem in @($actOrdSync.PerBoxDetails)) {
-                                if ($bpItem -and [string]$bpItem.Box -ieq $accName) { $bpMatch = $bpItem; break }
-                            }
-                        }
-                        if ($null -ne $bpMatch) {
-                            [void](Sync-BoxDirectAutoOrderSave $accName $actOrdSync $bpMatch)
-                        }
-                    }
-                }
-            } catch {}
-        }
-    }
-
     try {
         $saveDirSync = Join-Path $AccountsRoot "$accName\save"
         if ([System.IO.Directory]::Exists($saveDirSync)) {
@@ -2476,17 +2324,16 @@ function Build-RoKBoxFlagPlanForFeature {
                 $maxKm = if ($script:FarmConfig -and $null -ne $script:FarmConfig.MaxDistKm -and [int]$script:FarmConfig.MaxDistKm -gt 0) { [int]$script:FarmConfig.MaxDistKm } else { 50 }
                 $minRss = if ($script:FarmConfig -and $null -ne $script:FarmConfig.MinRssRemain -and [int]$script:FarmConfig.MinRssRemain -ge 0) { [int]$script:FarmConfig.MinRssRemain } else { 100 }
                 $fAllyVal = if ($fAlliance) { 1 } else { 0 }
-                $peerInfo = Get-AutoFarmPeerSyncInfo $BoxName
-                [void]$wPaths.Add("autofarm_cfg.txt"); [void]$wTexts.Add("MAX_KM=$maxKm`nMIN_RSS=$minRss`nFARM_ALLIANCE=$fAllyVal`nMY_BOX=$($peerInfo.MyBox)`nBOX_INDEX=$($peerInfo.BoxIndex)`nBOX_COUNT=$($peerInfo.BoxCount)`nFARM_STAGGER_MS=$($peerInfo.StaggerMs)`nPEER_BOXES=$($peerInfo.PeerList)`nACCOUNTS_DIR=$($peerInfo.AccountsDir)`n")
+                [void]$wPaths.Add("autofarm_cfg.txt"); [void]$wTexts.Add("MAX_KM=$maxKm`nMIN_RSS=$minRss`nFARM_ALLIANCE=$fAllyVal`n")
+                if ($fFood -or $fWood -or $fStone -or $fGold) { [void]$wPaths.Add("autofarm.on"); [void]$wTexts.Add("1") } else { [void]$dPaths.Add("autofarm.on") }
                 if ($fFood) { [void]$wPaths.Add("autofarm_r1.on"); [void]$wTexts.Add("1") } else { [void]$dPaths.Add("autofarm_r1.on") }
                 if ($fWood) { [void]$wPaths.Add("autofarm_r2.on"); [void]$wTexts.Add("1") } else { [void]$dPaths.Add("autofarm_r2.on") }
                 if ($fStone) { [void]$wPaths.Add("autofarm_r3.on"); [void]$wTexts.Add("1") } else { [void]$dPaths.Add("autofarm_r3.on") }
                 if ($fGold) { [void]$wPaths.Add("autofarm_r4.on"); [void]$wTexts.Add("1") } else { [void]$dPaths.Add("autofarm_r4.on") }
                 if ($fAlliance) { [void]$wPaths.Add("autofarm_alliance.on"); [void]$wTexts.Add("1") } else { [void]$dPaths.Add("autofarm_alliance.on") }
                 if ($tMode -eq 2) { [void]$wPaths.Add("autofarm_territory.on"); [void]$wTexts.Add("1") } else { [void]$dPaths.Add("autofarm_territory.on") }
-                if ($fFood -or $fWood -or $fStone -or $fGold) { [void]$wPaths.Add("autofarm.on"); [void]$wTexts.Add("1") } else { [void]$dPaths.Add("autofarm.on") }
             } else {
-                foreach ($ff in @("autofarm.on", "autofarm_alliance.on", "autofarm_territory.on", "autofarm_cfg.txt", "autofarm_claims.txt", "autofarm_peer_claims.txt", "autofarm_r1.on", "autofarm_r2.on", "autofarm_r3.on", "autofarm_r4.on")) { [void]$dPaths.Add($ff) }
+                foreach ($ff in @("autofarm.on", "autofarm_alliance.on", "autofarm_territory.on", "autofarm_cfg.txt", "autofarm_r1.on", "autofarm_r2.on", "autofarm_r3.on", "autofarm_r4.on")) { [void]$dPaths.Add($ff) }
             }
         }
         if ($doAll -or $effFeat -ieq "Harvest" -or $effFeat -ieq "FarmHarvest") {
@@ -3247,114 +3094,6 @@ function Clear-BoxAccountOpFlags([string]$accName) {
     }
 }
 
-function Sync-BoxDirectAutoOrderSave([string]$BoxName, [hashtable]$Order, [hashtable]$BoxPlanEntry) {
-    if (-not $BoxName -or $null -eq $Order -or $null -eq $BoxPlanEntry) { return $false }
-    $accDir = Join-Path $AccountsRoot $BoxName
-    if (-not [System.IO.Directory]::Exists($accDir)) { return $false }
-    $saveDir = Join-Path $accDir "save"
-    try {
-        if (-not [System.IO.Directory]::Exists($saveDir)) {
-            New-Item -ItemType Directory -Path $saveDir -Force | Out-Null
-        }
-
-        $planF = if ($null -ne $BoxPlanEntry.PlanFood)  { [double]$BoxPlanEntry.PlanFood }  else { 0.0 }
-        $planW = if ($null -ne $BoxPlanEntry.PlanWood)  { [double]$BoxPlanEntry.PlanWood }  else { 0.0 }
-        $planS = if ($null -ne $BoxPlanEntry.PlanStone) { [double]$BoxPlanEntry.PlanStone } else { 0.0 }
-        $planG = if ($null -ne $BoxPlanEntry.PlanGold)  { [double]$BoxPlanEntry.PlanGold }  else { 0.0 }
-
-        $delF = if ($null -ne $BoxPlanEntry.DeliveredFood)  { [double]$BoxPlanEntry.DeliveredFood }  else { 0.0 }
-        $delW = if ($null -ne $BoxPlanEntry.DeliveredWood)  { [double]$BoxPlanEntry.DeliveredWood }  else { 0.0 }
-        $delS = if ($null -ne $BoxPlanEntry.DeliveredStone) { [double]$BoxPlanEntry.DeliveredStone } else { 0.0 }
-        $delG = if ($null -ne $BoxPlanEntry.DeliveredGold)  { [double]$BoxPlanEntry.DeliveredGold }  else { 0.0 }
-
-        $remF = [long][Math]::Max(0L, [Math]::Round(($planF - $delF) * 1000000.0))
-        $remW = [long][Math]::Max(0L, [Math]::Round(($planW - $delW) * 1000000.0))
-        $remS = [long][Math]::Max(0L, [Math]::Round(($planS - $delS) * 1000000.0))
-        $remG = [long][Math]::Max(0L, [Math]::Round(($planG - $delG) * 1000000.0))
-
-        $flagFile = Join-Path $saveDir "autoorder.on"
-        $cfgFile  = Join-Path $saveDir "autoorder_cfg.txt"
-        if (($remF + $remW + $remS + $remG) -le 0L) {
-            Remove-FlagFileIfExists $flagFile
-            Remove-FlagFileIfExists $cfgFile
-            return $false
-        }
-
-        $ordId  = if ($Order.Id) { ([string]$Order.Id -replace '[\r\n|]', '').Trim() } else { "" }
-        $runTok = if ($BoxPlanEntry.RunToken) { ([string]$BoxPlanEntry.RunToken -replace '[\r\n|]', '').Trim() } else { "" }
-        $sndPid = if ($BoxPlanEntry.RoleId -and ([string]$BoxPlanEntry.RoleId -match '^\d+$')) { [string]$BoxPlanEntry.RoleId } else { "0" }
-        $tgtX   = 0; [void][int]::TryParse([string]$Order.CoordX, [ref]$tgtX)
-        $tgtY   = 0; [void][int]::TryParse([string]$Order.CoordY, [ref]$tgtY)
-        $tgtPid = 0L
-        if ($null -ne $Order.RecipientPlayerId) {
-            try { $tgtPid = [Math]::Max(0L, [long]$Order.RecipientPlayerId) } catch { $tgtPid = 0L }
-        }
-        $rawSrv = if ($Order.Server) { [string]$Order.Server } elseif ($BoxPlanEntry.Server) { [string]$BoxPlanEntry.Server } else { "" }
-        $tgtSrvStr = ""
-        if ($rawSrv) {
-            if (Get-Command Convert-RoKKingdomCodeToRealServer -ErrorAction SilentlyContinue) {
-                $tgtSrvStr = Convert-RoKKingdomCodeToRealServer $rawSrv
-            } else {
-                $tgtSrvStr = ($rawSrv -replace '[^0-9]', '').Trim()
-            }
-        }
-        $tgtSrv = 0L
-        if ($tgtSrvStr) { [void][long]::TryParse($tgtSrvStr, [ref]$tgtSrv) }
-        $resvM = if ($null -ne $Order.ReserveM) { [Math]::Max(0.0, [double]$Order.ReserveM) } else { 1.0 }
-        $resvRaw = [long][Math]::Max(0L, [Math]::Round($resvM * 1000000.0))
-        $recallMs = 120000
-        if ($null -ne $Order.RecallTimeoutMs) {
-            try {
-                $tmpMs = [int]$Order.RecallTimeoutMs
-                if ($tmpMs -gt 0) { $recallMs = $tmpMs }
-            } catch {}
-        }
-        $restoreFarm = 1
-        if ($null -ne $Order.RestoreFarm) {
-            $rfRaw = ([string]$Order.RestoreFarm).Trim().ToLowerInvariant()
-            if ($rfRaw -eq "0" -or $rfRaw -eq "false") { $restoreFarm = 0 }
-        }
-
-        $lines = @(
-            "ORDER_ID=$ordId",
-            "RUN_TOKEN=$runTok",
-            "SENDER_PID=$sndPid",
-            "TARGET_X=$tgtX",
-            "TARGET_Y=$tgtY",
-            "TARGET_PID=$tgtPid",
-            "TARGET_SRV=$tgtSrv",
-            "RESERVE=$resvRaw",
-            "FOOD=$remF",
-            "WOOD=$remW",
-            "STONE=$remS",
-            "GOLD=$remG",
-            "RECALL_TIMEOUT_MS=$recallMs",
-            "RESTORE_FARM=$restoreFarm"
-        )
-        $cfgBody = ($lines -join "`n") + "`n"
-        Set-Utf8NoBomFileIfChanged $cfgFile $cfgBody
-        Set-AsciiFileIfChanged $flagFile "1"
-        return $true
-    } catch {
-        return $false
-    }
-}
-
-function Disable-BoxDirectAutoOrderSave([string]$BoxName) {
-    if (-not $BoxName) { return }
-    $saveDir = Join-Path $AccountsRoot "$BoxName\save"
-    if (-not [System.IO.Directory]::Exists($saveDir)) { return }
-    foreach ($fn in @("autoorder.on", "autoorder_cfg.txt")) {
-        Remove-FlagFileIfExists (Join-Path $saveDir $fn)
-    }
-    $resumePath = Join-Path $saveDir "autoorder_farm_resume.txt"
-    if ([System.IO.File]::Exists($resumePath)) {
-        try {
-            [System.IO.File]::SetLastWriteTimeUtc($resumePath, [DateTime]::UtcNow)
-        } catch {}
-    }
-}
-
 function Disable-AllBoxesAllAutomationFlags {
     Disable-AllBoxesAutoFog
     Disable-AllBoxesAutoCave
@@ -3379,6 +3118,5 @@ function Disable-AllBoxesAllAutomationFlags {
         Disable-BoxDirectAutoEventSave $bn
         Disable-BoxDirectAutoRotateSave $bn
         Disable-BoxDirectAutoTutorialSave $bn
-        Disable-BoxDirectAutoOrderSave $bn
     }
 }

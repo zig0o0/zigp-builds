@@ -256,9 +256,6 @@ function Invoke-BoxAutomationSteps([string]$acc, [bool]$forceImmediate = $false)
         }
     }
     if ($st.Farm -or $st.Harvest) {
-        if ($st.Farm -and (Get-Command Sync-AutoFarmPeerClaimsFiles -ErrorAction SilentlyContinue)) {
-            Sync-AutoFarmPeerClaimsFiles
-        }
         if (Get-Command Invoke-AutoFarmHarvestStepForBox -ErrorAction SilentlyContinue) {
             Invoke-AutoFarmHarvestStepForBox $acc $forceImmediate
         } else {
@@ -658,13 +655,9 @@ function Start-TargetBoxesOnboarding([string[]]$targetBoxes, [bool]$oneShotOnboa
                 if ((Get-Command Test-IsBoxPureManualMode -ErrorAction SilentlyContinue) -and (Test-IsBoxPureManualMode $rk)) {
                     continue
                 }
-                if ((Get-Command Test-IsBoxAssignedToActiveOrder -ErrorAction SilentlyContinue) -and (Test-IsBoxAssignedToActiveOrder $rk)) {
-                    continue
-                }
                 Stop-SingleAccountBox $rk $true
             }
         }
-        $script:Orch.Active = $true
         $script:Orch.Mode = 0
         $script:Orch.OnboardingOneShot = $isOneShot
         $script:Orch.BatchSize = $batchSz
@@ -736,9 +729,6 @@ function Start-Orchestrator([int]$modeIdx) {
     foreach ($rk in @($running.Keys)) {
         if ($firstSlice -notcontains $rk) {
             if ((Get-Command Test-IsBoxPureManualMode -ErrorAction SilentlyContinue) -and (Test-IsBoxPureManualMode $rk)) {
-                continue
-            }
-            if ((Get-Command Test-IsBoxAssignedToActiveOrder -ErrorAction SilentlyContinue) -and (Test-IsBoxAssignedToActiveOrder $rk)) {
                 continue
             }
             Stop-SingleAccountBox $rk $true
@@ -1386,10 +1376,8 @@ $cycleTimer.Add_Tick({
                             $remB = $script:Orch.HoldSec - $inGameSec
                             if ($remB -lt $minRemSec) { $minRemSec = $remB }
                             if ($inGameSec -ge $script:Orch.HoldSec) {
-                                if (-not ((Get-Command Test-IsBoxAssignedToActiveOrder -ErrorAction SilentlyContinue) -and (Test-IsBoxAssignedToActiveOrder $bAcc))) {
-                                    $shouldClose = $true
-                                    $doneReason = (U "\u0110\u1ee7 ") + ([int][Math]::Round($script:Orch.HoldSec / 60.0)) + (U " ph\u00fat")
-                                }
+                                $shouldClose = $true
+                                $doneReason = (U "\u0110\u1ee7 ") + ([int][Math]::Round($script:Orch.HoldSec / 60.0)) + (U " ph\u00fat")
                             }
                         } else {
                             $telB = Get-LiveSessionBoxTelemetry $bAcc $bst.LaunchUtc ([bool]$bst.WasRunning)
@@ -1583,9 +1571,6 @@ $cycleTimer.Add_Tick({
                     foreach ($acc in $batch) {
                         if ($script:BoxReportCache) { [void]$script:BoxReportCache.Remove($acc) }
                         try { [void](Get-RealBoxSaveReport $acc (Join-Path $AccountsRoot $acc)) } catch {}
-                        if ((Get-Command Test-IsBoxAssignedToActiveOrder -ErrorAction SilentlyContinue) -and (Test-IsBoxAssignedToActiveOrder $acc)) {
-                            continue
-                        }
                         Stop-SingleAccountBox $acc $true
                     }
                     [void](Invoke-SystemOptimizationPass $true $false)
@@ -2541,7 +2526,7 @@ $chkAutoAllianceBuild.Add_CheckedChanged({
         if ($chkAutoAllianceBuild.Checked) {
             Invoke-LoadFeatureConfigIfChanged "AllianceBuild" "alliance_build_config.json" { Load-AllianceBuildConfigFromDisk }
             $cfgSum = if (Get-Command Format-AllianceBuildConfigSummaryText -ErrorAction SilentlyContinue) { Format-AllianceBuildConfigSummaryText } else { "" }
-            Write-AppLog "XAY_LM" ((U "\u0110\u00e3 B\u1eacT [X\u00e2y Li\u00ean Minh] [") + $cfgSum + (U "]: \u0110i\u1ec1u qu\u00e2n x\u00e2y c\u1edd, ph\u00e1o \u0111\u00e0i, b\u00e3i li\u00ean minh & Auto X\u00e2y B\u00e3i Li\u00ean Minh ng\u1ea7m 100% (0 Gem)."))
+            Write-AppLog "XAY_LM" ((U "\u0110\u00e3 B\u1eacT [<X\u00e2y Li\u00ean Minh>] [") + $cfgSum + (U "]: \u0110i\u1ec1u qu\u00e2n x\u00e2y c\u1edd, ph\u00e1o \u0111\u00e0i, b\u00e3i li\u00ean minh & Auto X\u00e2y B\u00e3i Li\u00ean Minh ng\u1ea7m 100% (0 Gem)."))
             Invoke-ZigpFeatureFlagSync -Feature "AllianceBuild" -Enabled $true -Control $form -SyncFallback {
                 if (Get-Command Sync-AllBoxesAutoAllianceBuildSave -ErrorAction SilentlyContinue) {
                     Sync-AllBoxesAutoAllianceBuildSave $true
@@ -2555,7 +2540,7 @@ $chkAutoAllianceBuild.Add_CheckedChanged({
             }
         }
         else {
-            Write-AppLog "XAY_LM" (U "\u0110\u00e3 T\u1eaeT [X\u00e2y Li\u00ean Minh] -> \u0110\u00e3 ng\u1eaft l\u1ec7nh x\u00e2y d\u1ef1ng c\u00f4ng tr\u00ecnh Li\u00ean minh!")
+            Write-AppLog "XAY_LM" (U "\u0110\u00e3 T\u1eaeT [<X\u00e2y Li\u00ean Minh>] -> \u0110\u00e3 ng\u1eaft l\u1ec7nh x\u00e2y d\u1ef1ng c\u00f4ng tr\u00ecnh Li\u00ean minh!")
             Invoke-ZigpFeatureFlagSync -Feature "AllianceBuild" -Enabled $false -Control $form -SyncFallback {
                 if (Get-Command Sync-AllBoxesAutoAllianceBuildSave -ErrorAction SilentlyContinue) {
                     Sync-AllBoxesAutoAllianceBuildSave $false
@@ -2850,11 +2835,6 @@ $scoutTimer.Add_Tick({
             if (Get-Command Invoke-AccountOpsLogPollStep -ErrorAction SilentlyContinue) {
                 $opsChanged = Invoke-AccountOpsLogPollStep
                 if ($opsChanged) {
-                    Refresh-AllBoxesGrid
-                }
-            }
-            if (Get-Command Invoke-OrderDeliveryLogPollStep -ErrorAction SilentlyContinue) {
-                if (Invoke-OrderDeliveryLogPollStep) {
                     Refresh-AllBoxesGrid
                 }
             }

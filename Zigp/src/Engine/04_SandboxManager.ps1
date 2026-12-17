@@ -3606,14 +3606,6 @@ function Stop-SingleAccountBox([string]$accName, [bool]$keepAutoFlags = $false) 
         Disable-BoxDirectAutoAllianceSave $accName
         if (Get-Command Disable-BoxDirectAutoClanSave -ErrorAction SilentlyContinue) { Disable-BoxDirectAutoClanSave $accName }
         Disable-BoxDirectAutoMarketSave $accName
-        if (Get-Command Disable-BoxDirectAutoOrderSave -ErrorAction SilentlyContinue) {
-            Disable-BoxDirectAutoOrderSave $accName
-        } else {
-            foreach ($ofn in @("autoorder.on", "autoorder_cfg.txt")) {
-                $ofp = Join-Path $AccountsRoot "$accName\save\$ofn"
-                try { if (Test-Path $ofp) { Remove-Item -LiteralPath $ofp -Force -ErrorAction SilentlyContinue } } catch {}
-            }
-        }
         Disable-BoxDirectAutoUseSave $accName
         if (Get-Command Disable-BoxDirectAutoEventSave -ErrorAction SilentlyContinue) { Disable-BoxDirectAutoEventSave $accName }
         if (Get-Command Disable-BoxDirectAutoRotateSave -ErrorAction SilentlyContinue) { Disable-BoxDirectAutoRotateSave $accName }

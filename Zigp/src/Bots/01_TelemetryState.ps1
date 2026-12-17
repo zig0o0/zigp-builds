@@ -98,11 +98,13 @@ function ConvertFrom-AutoFarmHeroIdCsv([string]$csv) {
 }
 
 function Resolve-AutoFarmActiveHeroIds([bool]$hasCsvField, [int[]]$csvHeroIds, [int]$activeMarches, [int[]]$recentDispatchIds) {
-    if ($hasCsvField) {
-        if ($null -eq $csvHeroIds) { return ,([int[]]@()) }
+    if ($activeMarches -le 0) {
+        return ,([int[]]@())
+    }
+    if ($hasCsvField -and $null -ne $csvHeroIds -and $csvHeroIds.Count -gt 0) {
         return ,([int[]]@($csvHeroIds))
     }
-    if ($activeMarches -le 0 -or $null -eq $recentDispatchIds -or $recentDispatchIds.Count -eq 0) {
+    if ($null -eq $recentDispatchIds -or $recentDispatchIds.Count -eq 0) {
         return ,([int[]]@())
     }
     $pickedRev = New-Object System.Collections.Generic.List[int]
@@ -1626,11 +1628,7 @@ function Get-LiveSessionBoxTelemetry([string]$accName, [DateTime]$launchUtc, [bo
         HasAutoFogAllianceStat = $false
         HasAutoFogAlliBuildStat = $false
         HasAutoFogMarketStat = $false
-        HasAutoFogOrderStat  = $false
         HasAutoFogRss       = $false
-        AccName             = $accName
-        OrderId             = ""
-        OrderState          = ""
         ActiveScouts        = 0
         MovingScouts        = 0
         RealScoutLimit      = 1
@@ -2198,24 +2196,6 @@ function Get-LiveSessionBoxTelemetry([string]$accName, [DateTime]$launchUtc, [bo
                     $res.MarketActs      = $ma
                 }
             }
-            elseif ($ln -match '"E"\s*:\s*"AutoFogOrderStat"') {
-                $res.EnteredGame = $true
-                $res.HasAutoFogOrderStat = $true
-                if ($ln -match '"1"\s*:\s*"([^"\|]*)\|([^"\|]*)\|([^"]*)"') {
-                    $res.OrderId    = $matches[1]
-                    $res.OrderState = $matches[3]
-                }
-            }
-            elseif ($ln -match '"E"\s*:\s*"AutoFogOrderSend"') {
-                $res.EnteredGame = $true
-                $res.HasAutoFogOrderStat = $true
-                if ($ln -match '"1"\s*:\s*"([^"\|]*)\|') {
-                    $res.OrderId = $matches[1]
-                }
-                if ($ln -match '"3"\s*:\s*"[^"\|]*\|[^"\|]*\|[^"\|]*\|[^"\|]*\|[^"\|]*\|[^"\|]*\|([^"]*)"') {
-                    $res.OrderState = $matches[1]
-                }
-            }
             elseif ($ln -match '"E"\s*:\s*"(AutoFogSpeedup|AutoFogSpeedupStat)"') {
                 $res.EnteredGame = $true
             }
@@ -2304,42 +2284,9 @@ function Get-LiveSessionBoxTelemetry([string]$accName, [DateTime]$launchUtc, [bo
     return $res
 }
 
-function Test-BoxSessionTasksDone($tel, [double]$inGameSec, [bool]$wantFog, [bool]$wantFarm, [int]$holdModeSec, [bool]$wantHarvest = $false, [bool]$wantTrain = $false, [bool]$wantCave = $false, [int]$orchMode = 1, [int]$queueCount = 2, [bool]$wantBuild = $false, [bool]$wantGift = $false, [bool]$wantResearch = $false, [bool]$wantCmd = $false, [bool]$wantRift = $false, [bool]$wantAlliance = $false, [bool]$wantMarket = $false, [bool]$wantClan = $false, [bool]$wantEvent = $false, [bool]$wantUse = $false, [bool]$wantBarb = $false, [bool]$wantAllianceBuild = $false, [string]$accName = "") {
+function Test-BoxSessionTasksDone($tel, [double]$inGameSec, [bool]$wantFog, [bool]$wantFarm, [int]$holdModeSec, [bool]$wantHarvest = $false, [bool]$wantTrain = $false, [bool]$wantCave = $false, [int]$orchMode = 1, [int]$queueCount = 2, [bool]$wantBuild = $false, [bool]$wantGift = $false, [bool]$wantResearch = $false, [bool]$wantCmd = $false, [bool]$wantRift = $false, [bool]$wantAlliance = $false, [bool]$wantMarket = $false, [bool]$wantClan = $false, [bool]$wantEvent = $false, [bool]$wantUse = $false, [bool]$wantBarb = $false, [bool]$wantAllianceBuild = $false) {
     if (-not $tel -or (-not $tel.EnteredGame)) {
         return @{ Done = $false; Reason = (U "\u0110ang v\u00e0o Game...") }
-    }
-
-    $effAcc = if ($accName) { $accName } elseif ($tel.ContainsKey("AccName") -and $tel.AccName) { [string]$tel.AccName } else { "" }
-    $ordActive = $false
-    $ordIdTag  = ""
-    if ($effAcc) {
-        $ordFlagPath = Join-Path $AccountsRoot "$effAcc\save\autoorder.on"
-        if ([System.IO.File]::Exists($ordFlagPath)) {
-            $ordActive = $true
-            $ordCfgPath = Join-Path $AccountsRoot "$effAcc\save\autoorder_cfg.txt"
-            if ([System.IO.File]::Exists($ordCfgPath)) {
-                try {
-                    $cfgRaw = [System.IO.File]::ReadAllText($ordCfgPath, [System.Text.Encoding]::UTF8)
-                    if ($cfgRaw -match '(?m)^ORDER_ID=([^\r\n]+)') {
-                        $ordIdTag = $matches[1].Trim()
-                    }
-                } catch {}
-            }
-        }
-        if ((Get-Command Test-IsBoxAssignedToActiveOrder -ErrorAction SilentlyContinue) -and (Test-IsBoxAssignedToActiveOrder $effAcc)) {
-            $ordActive = $true
-            if (-not $ordIdTag -and (Get-Command Get-ActiveOrderForBox -ErrorAction SilentlyContinue)) {
-                $actOrdTel = Get-ActiveOrderForBox $effAcc
-                if ($actOrdTel -and $actOrdTel.Id) { $ordIdTag = [string]$actOrdTel.Id }
-            }
-        }
-    } elseif ($tel.ContainsKey("HasAutoFogOrderStat") -and $tel.HasAutoFogOrderStat -and ($tel.OrderState -notin @("", "DONE", "CANCELLED", "REASSIGNED"))) {
-        $ordActive = $true
-        if ($tel.OrderId) { $ordIdTag = [string]$tel.OrderId }
-    }
-    if ($ordActive) {
-        $idPart = if ($ordIdTag) { " [$ordIdTag]" } else { "" }
-        return @{ Done = $false; Reason = ((U "\u0110ang giao RSS \u0111\u01a1n") + $idPart) }
     }
 
     # Sequential mode with only 1 Box in queue: keep running continuously without pointless close-reopen loops

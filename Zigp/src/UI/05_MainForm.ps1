@@ -520,9 +520,9 @@ $chkAutoRift = $riftRow.CheckBox
 $btnRiftGear = $riftRow.GearButton
 $uiToolTip.SetToolTip($chkAutoRift, (U "Auto \u0111i Ph\u00f3 B\u1ea3n < Con \u0110\u01b0\u1eddng B\u00e1o Th\u00f9 > (X\u1ebfp \u0111\u1ed9i m\u1ea1nh nh\u1ea5t + X2 + Auto Skill + T\u1ef1 qua m\u00e0n) & Auto nh\u1eadn qu\u00e0 treo m\u00e1y AFK"))
 
-# --- NHOM 3: XAY DUNG (AUTO XAY, NGHIEN CUU THEO LICH) ---
+# --- NHOM 3: XAY DUNG (AUTO XAY, NGHIEN CUU THEO LICH, <XAY LIEN MINH>) ---
 $grpXayDung = Add-FuncGroup $pnlFuncScroll "XAY_DUNG" (U "3. X\u00e2y D\u1ef1ng") "cityhall" ([System.Drawing.Color]::FromArgb(250, 204, 21))
-$uiToolTip.SetToolTip($grpXayDung.HeaderPanel, (U "Nh\u00f3m X\u00e2y D\u1ef1ng: Auto X\u00e2y, Nghi\u00ean c\u1ee9u H\u1ecdc Vi\u1ec7n theo c\u00e2y l\u1ecbch tr\u00ecnh (B\u1ea5m ti\u00eau \u0111\u1ec1 \u0111\u1ec3 Thu g\u1ecdn / M\u1edf r\u1ed9ng)"))
+$uiToolTip.SetToolTip($grpXayDung.HeaderPanel, (U "Nh\u00f3m X\u00e2y D\u1ef1ng: Auto X\u00e2y, Nghi\u00ean c\u1ee9u H\u1ecdc Vi\u1ec7n theo c\u00e2y l\u1ecbch tr\u00ecnh, <X\u00e2y Li\u00ean Minh> (B\u1ea5m ti\u00eau \u0111\u1ec1 \u0111\u1ec3 Thu g\u1ecdn / M\u1edf r\u1ed9ng)"))
 
 $buildRow = Add-RealCheckItem $pnlFuncScroll "XAY_DUNG" (U "Auto X\u00e2y") $false $true "cityhall"
 $chkAutoBuild = $buildRow.CheckBox
@@ -534,9 +534,14 @@ $chkAutoResearch = $researchRow.CheckBox
 $btnResearchGear = $researchRow.GearButton
 $uiToolTip.SetToolTip($chkAutoResearch, (U "T\u1ef1 \u0111\u1ed9ng nghi\u00ean c\u1ee9u c\u00f4ng ngh\u1ec7 Kinh T\u1ebf & Qu\u00e2n S\u1ef1 theo C\u00e2y L\u1ecbch Tr\u00ecnh \u0111\u00e3 \u0111\u1eb7t, t\u1ef1 m\u1edf Pre-tech, nh\u1eadn xong & xin Tr\u1ee3 gi\u00fap Li\u00ean minh (0 t\u1ed1n Gem)"))
 
-# --- NHOM 4: LIEN MINH (AUTO TRO GIUP, AUTO TANG CONG NGHE, AUTO NHAN QUA TANG LM, XAY LIEN MINH) ---
+$alliBuildRow = Add-RealCheckItem $pnlFuncScroll "XAY_DUNG" (U "<X\u00e2y Li\u00ean Minh>") $false $true "alliance"
+$chkAutoAllianceBuild = $alliBuildRow.CheckBox
+$btnAllianceBuildGear = $alliBuildRow.GearButton
+$uiToolTip.SetToolTip($chkAutoAllianceBuild, (U "<X\u00e2y Li\u00ean Minh>: \u0110i\u1ec1u qu\u00e2n x\u00e2y c\u1edd, ph\u00e1o \u0111\u00e0i, b\u00e3i li\u00ean minh (\u1edf l\u1ea1i farm ti\u1ebfp) & Auto X\u00e2y B\u00e3i Li\u00ean Minh theo t\u1ecda \u0111\u1ed9 ng\u1ea7m 100% (0 Gem)"))
+
+# --- NHOM 4: LIEN MINH (AUTO TRO GIUP, AUTO TANG CONG NGHE, AUTO NHAN QUA TANG LM) ---
 $grpLienMinh = Add-FuncGroup $pnlFuncScroll "LIEN_MINH" (U "4. Li\u00ean Minh") "alliance" ([System.Drawing.Color]::FromArgb(167, 139, 250))
-$uiToolTip.SetToolTip($grpLienMinh.HeaderPanel, (U "Nh\u00f3m Li\u00ean Minh: Auto Li\u00ean Minh, Li\u00ean Minh, X\u00e2y Li\u00ean Minh (B\u1ea5m ti\u00eau \u0111\u1ec1 \u0111\u1ec3 Thu g\u1ecdn / M\u1edf r\u1ed9ng)"))
+$uiToolTip.SetToolTip($grpLienMinh.HeaderPanel, (U "Nh\u00f3m Li\u00ean Minh: Auto Tr\u1ee3 gi\u00fap, Auto T\u1eb7ng c\u00f4ng ngh\u1ec7, Auto Nh\u1eadn qu\u00e0 t\u1eb7ng Li\u00ean minh (B\u1ea5m ti\u00eau \u0111\u1ec1 \u0111\u1ec3 Thu g\u1ecdn / M\u1edf r\u1ed9ng)"))
 
 $alliRow = Add-RealCheckItem $pnlFuncScroll "LIEN_MINH" (U "Auto Li\u00ean Minh") $false $true "alliance"
 $chkAutoAlliance = $alliRow.CheckBox
@@ -547,11 +552,6 @@ $clanRow = Add-RealCheckItem $pnlFuncScroll "LIEN_MINH" (U "Li\u00ean Minh") $fa
 $chkAutoClan = $clanRow.CheckBox
 $btnClanGear = $clanRow.GearButton
 $uiToolTip.SetToolTip($chkAutoClan, (U "Li\u00ean Minh: Ch\u1ecdn Box t\u1ea1o l\u00e2u nh\u1ea5t m\u1ed7i Server l\u00e0m Tr\u01b0\u1edfng LM t\u1ef1 t\u1ea1o Li\u00ean minh m\u1edbi, auto m\u1eddi c\u00e1c Box kh\u00e1c c\u00f9ng Server v\u00e0 c\u00e1c Box kh\u00e1c t\u1ef1 \u0111\u1ed3ng \u00fd gia nh\u1eadp."))
-
-$alliBuildRow = Add-RealCheckItem $pnlFuncScroll "LIEN_MINH" (U "X\u00e2y Li\u00ean Minh") $false $true "alliance"
-$chkAutoAllianceBuild = $alliBuildRow.CheckBox
-$btnAllianceBuildGear = $alliBuildRow.GearButton
-$uiToolTip.SetToolTip($chkAutoAllianceBuild, (U "X\u00e2y Li\u00ean Minh: \u0110i\u1ec1u qu\u00e2n x\u00e2y c\u1edd, ph\u00e1o \u0111\u00e0i, b\u00e3i li\u00ean minh (\u1edf l\u1ea1i farm ti\u1ebfp) & Auto X\u00e2y B\u00e3i Li\u00ean Minh theo t\u1ecda \u0111\u1ed9 ng\u1ea7m 100% (0 Gem)"))
 
 # --- NHOM 5: TAO & XOAY NHAN VAT (TAO HANG LOAT BOX MOI & XOAY NHAN VAT THEO DANH SAO) ---
 $grpTao = Add-FuncGroup $pnlFuncScroll "TAO" (U "5. T\u1ea1o & Nh\u00e2n V\u1eadt") "cityhall" ([System.Drawing.Color]::FromArgb(244, 114, 182))
@@ -1198,6 +1198,29 @@ $dgvInfo.Add_CellPainting({
         }
     })
 
+function Sync-FarmInfoRow17Height {
+    if ($dgvInfo -and (-not $dgvInfo.IsDisposed) -and $dgvInfo.Columns.Count -gt 1 -and $dgvInfo.Rows.Count -gt 17 -and $script:CurFarmActiveHeroes -and $script:CurFarmActiveHeroes.Count -gt 0) {
+        $newH = Get-FarmInfoRowHeight $script:CurFarmActiveHeroes.Count $dgvInfo.Columns[1].Width $dgvInfo.RowTemplate.Height
+        if ($dgvInfo.Rows[17].Height -ne $newH) {
+            $dgvInfo.Rows[17].Height = $newH
+        }
+        $dgvInfo.InvalidateCell(1, 17)
+    }
+}
+
+$dgvInfo.Add_ColumnWidthChanged({
+        param($s, $e)
+        if ($dgvInfo -and $dgvInfo.Columns.Count -gt 1 -and $dgvInfo.Rows.Count -gt 17 -and $script:CurFarmActiveHeroes -and $script:CurFarmActiveHeroes.Count -gt 0) {
+            try {
+                Sync-FarmInfoRow17Height
+            } catch {
+                if (((-not (Test-Path function:Test-ZigpShouldRunSync)) -or (-not (Test-ZigpShouldRunSync))) -and (Get-Command Schedule-ZigpUiTimerOnce -ErrorAction SilentlyContinue)) {
+                    Schedule-ZigpUiTimerOnce "dgvinfo_row17_height" 15 { Sync-FarmInfoRow17Height }
+                }
+            }
+        }
+    })
+
 $btnPauseLog = New-FlatButton (U "\u23f8 T\u1ea1m d\u1eebng ghi log") 1018 686 164 30 $BgPanel $FgWhite
 $btnClearLog = New-FlatButton (U "\u2716 X\u00f3a log")               1188 686 148 30 $BgPanel $FgWhite
 $form.Controls.Add($btnPauseLog)
@@ -1401,7 +1424,7 @@ function Update-LeftFuncCards([switch]$StateOnly) {
             }
         }
     }
-    Sync-FuncRowState $alliBuildRow ([bool]$chkAutoAllianceBuild.Checked) ((U "[Li\u00ean Minh] C\u00e0i \u0111\u1eb7t X\u00e2y Li\u00ean Minh: ") + $abSumTxt + $abLiveSuffix)
+    Sync-FuncRowState $alliBuildRow ([bool]$chkAutoAllianceBuild.Checked) ((U "[X\u00e2y D\u1ef1ng] C\u00e0i \u0111\u1eb7t <X\u00e2y Li\u00ean Minh>: ") + $abSumTxt + $abLiveSuffix)
 
     Sync-FuncRowState $alliRow       ([bool]$chkAutoAlliance.Checked)    ((U "[Li\u00ean Minh] C\u00e0i \u0111\u1eb7t Auto Li\u00ean Minh: ") + (Get-AllianceConfigSummaryText))
     Sync-FuncRowState $clanRow       ([bool]$chkAutoClan.Checked)        ((U "[Li\u00ean Minh] T\u1ef1 t\u1ea1o & M\u1eddi LM c\u00f9ng Server: ") + (Get-ClanConfigSummaryText))
@@ -1568,6 +1591,7 @@ function Show-EmptyCharacterDetails($accName, $rep, $entry, $runningInfo = $null
     $script:CurFarmActiveHeroes = @()
     if ($dgvInfo -and $dgvInfo.Rows.Count -gt 17) {
         $dgvInfo.Rows[17].Height = $dgvInfo.RowTemplate.Height
+        $dgvInfo.Rows[17].Cells[1].ToolTipText = ""
     }
     Update-TotalResourceGrid $rep
     if (-not $accName) {
@@ -1852,8 +1876,11 @@ function Show-RealCharacterDetails($accName, $charObj, $rep, $entry, $runningInf
         $valColW  = if ($dgvInfo.Columns.Count -gt 1) { [int]$dgvInfo.Columns[1].Width } else { 166 }
         if ($script:CurFarmActiveHeroes -and $script:CurFarmActiveHeroes.Count -gt 0) {
             $dgvInfo.Rows[17].Height = Get-FarmInfoRowHeight $script:CurFarmActiveHeroes.Count $valColW $baseRowH
+            $heroTipNames = @($script:CurFarmActiveHeroes | ForEach-Object { $_.Name }) -join ", "
+            $dgvInfo.Rows[17].Cells[1].ToolTipText = (U "\u0110ang Farm ($($script:CurFarmActiveHeroes.Count)): ") + $heroTipNames
         } else {
             $dgvInfo.Rows[17].Height = $baseRowH
+            $dgvInfo.Rows[17].Cells[1].ToolTipText = ""
         }
         $dgvInfo.InvalidateCell(1, 17)
     }

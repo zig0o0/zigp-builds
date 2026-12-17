@@ -19,8 +19,6 @@ from lua_patches import (
     set_active_engine_dll,
     verify_ls_buffer,
     build_net_and_world_patches,
-    build_ui_worldmap_troop_list_patch,
-    build_ui_troops_manage_patch,
     build_scout_and_cave_patch,
     build_city_and_troops_patches,
     build_tutorial_and_load_patches,
@@ -30,7 +28,6 @@ from lua_patches import (
     build_market_merchant_patch,
     build_account_and_city_ops_patches,
     build_alliance_build_patch,
-    build_order_delivery_patch,
 )
 
 
@@ -131,13 +128,8 @@ def compile_edition_modules(edition, ls_path_override=None):
         raw_scen  = z.read("ScenarioHandler.ls")
         raw_stage = z.read("StageHandler.ls")
         raw_abh   = z.read("AllianceBuildHandler.ls")
-        raw_uidwm = z.read("UIDataWorldMapMgr.ls")
-        raw_uitm  = z.read("UIObjectAllUITroopsManage.ls")
-        raw_ch    = z.read("CarriageHandler.ls")
 
     p_net, p_fog, p_wmh, p_wm, p_rss       = build_net_and_world_patches(raw_net, raw_fog, raw_wmh, raw_wm, raw_rss)
-    p_uidwm                                = build_ui_worldmap_troop_list_patch(raw_uidwm)
-    p_uitm                                 = build_ui_troops_manage_patch(raw_uitm)
     p_scout                                = build_scout_and_cave_patch(raw_scout)
     p_cbr, p_th, p_cbh                     = build_city_and_troops_patches(raw_cbr, raw_th, raw_cbh)
     p_cbr                                  = build_account_and_city_ops_patches(p_cbr)
@@ -147,7 +139,6 @@ def compile_edition_modules(edition, ls_path_override=None):
     p_tech, p_hero, p_scen                 = build_tech_hero_rift_patches(raw_tech, raw_hero, raw_scen)
     p_stage                                = build_market_merchant_patch(raw_stage)
     p_abh                                  = build_alliance_build_patch(raw_abh)
-    p_ch                                   = build_order_delivery_patch(raw_ch)
 
     patched_map = {
         "NetMessageMgr.ls":            p_net,
@@ -176,9 +167,6 @@ def compile_edition_modules(edition, ls_path_override=None):
         "ScenarioHandler.ls":          p_scen,
         "StageHandler.ls":             p_stage,
         "AllianceBuildHandler.ls":     p_abh,
-        "UIDataWorldMapMgr.ls":        p_uidwm,
-        "UIObjectAllUITroopsManage.ls": p_uitm,
-        "CarriageHandler.ls":          p_ch,
     }
 
     for mod_name, mod_bytes in sorted(patched_map.items()):

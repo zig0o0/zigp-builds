@@ -509,7 +509,8 @@ function Get-OptimalFarmTroopAllocation {
         [int]$HeroCap = 0,
         [int]$OpenSlots = 1,
         $UnitStacks = @(),
-        [double]$LoadRatio = 0
+        [double]$LoadRatio = 0,
+        [double]$LoadBuff = 0.0
     )
 
     $totalIdle = 0L
@@ -520,13 +521,13 @@ function Get-OptimalFarmTroopAllocation {
         try { $cnt = [int](Get-AutoFarmNodeField $st @("UnitCount", "unitCount", "Count", "count") 0) } catch { $cnt = 0 }
         $uLoad = 0.0
         try { $uLoad = [double](Get-AutoFarmNodeField $st @("UnitLoad", "unitLoad", "Load", "load") 0) } catch { $uLoad = 0.0 }
-        if ($cnt -gt 0 -and $uLoad -gt 0) {
+        if ($cnt -gt 0 -and $uLoad -gt 0 -and (-not [double]::IsNaN($uLoad)) -and (-not [double]::IsInfinity($uLoad))) {
             $totalIdle += $cnt
             [void]$validStacks.Add($st)
         }
     }
 
-    if ($HeroCap -le 0 -or $totalIdle -le 0 -or $NodeRemain -le 0 -or $validStacks.Count -eq 0) {
+    if ($HeroCap -le 0 -or $totalIdle -le 0 -or [double]::IsNaN($NodeRemain) -or [double]::IsInfinity($NodeRemain) -or $NodeRemain -le 0 -or $validStacks.Count -eq 0) {
         return @{
             Units         = @()
             TotalUnits    = 0
@@ -536,10 +537,14 @@ function Get-OptimalFarmTroopAllocation {
         }
     }
 
-    $effSlots = [math]::Max(1, $OpenSlots)
-    $slotCap  = [int][math]::Min([double]$HeroCap, [math]::Max(1.0, [math]::Ceiling($totalIdle / [double]$effSlots)))
+    [void]$OpenSlots
+    $slotCap = [int]$HeroCap
 
-    $effRatio = if ($LoadRatio -gt 0) {
+    $safeLoadBuff = if ([double]::IsNaN($LoadBuff) -or [double]::IsInfinity($LoadBuff)) { 0.0 } else { [double]$LoadBuff }
+    $bufFactor = 1.0 + [math]::Max(0.0, $safeLoadBuff)
+    if ($bufFactor -le 0) { $bufFactor = 1.0 }
+
+    $effRatio = if ((-not [double]::IsNaN($LoadRatio)) -and (-not [double]::IsInfinity($LoadRatio)) -and ($LoadRatio -gt 0)) {
         [double]$LoadRatio
     } else {
         $rk = Resolve-AutoFarmResourceKind $ResourceType
@@ -552,44 +557,67 @@ function Get-OptimalFarmTroopAllocation {
         }
     }
 
-    $requiredLoad = [long][math]::Ceiling($NodeRemain * $effRatio)
+    $rawReqLoad = 1.01 * [double]$NodeRemain * $effRatio
+    $requiredLoad = if ([double]::IsNaN($rawReqLoad) -or $rawReqLoad -le 0) {
+        0L
+    } elseif ([double]::IsInfinity($rawReqLoad) -or $rawReqLoad -ge [double][long]::MaxValue) {
+        [long]::MaxValue
+    } else {
+        [long][math]::Ceiling($rawReqLoad)
+    }
 
-    $siegeStacks = New-Object 'System.Collections.Generic.List[object]'
-    $otherStacks = New-Object 'System.Collections.Generic.List[object]'
+    $sortableStacks = New-Object 'System.Collections.Generic.List[object]'
+    $origIdx = 0
     foreach ($st in $validStacks) {
         $isSiegeVal = Get-AutoFarmNodeField $st @("IsSiege", "isSiege") $null
         $uTypeVal   = [string](Get-AutoFarmNodeField $st @("UnitType", "unitType") "")
         $isSiege    = if ($null -ne $isSiegeVal) { [bool]$isSiegeVal } else { ($uTypeVal -match '^Siege$') }
-        if ($isSiege) {
-            [void]$siegeStacks.Add($st)
-        } else {
-            [void]$otherStacks.Add($st)
+        $tierVal    = Get-AutoFarmNodeField $st @("Tier", "tier") $null
+        $tierNum    = 1
+        if ($null -ne $tierVal -and "$tierVal" -ne "") {
+            try {
+                $parsedTier = [int]$tierVal
+                if ($parsedTier -gt 0) { $tierNum = $parsedTier }
+            } catch { $tierNum = 1 }
         }
+        $uIdRaw = Get-AutoFarmNodeField $st @("UnitId", "unitId", "Id", "id") 0
+        $uIdNum = 0L
+        if ($null -ne $uIdRaw -and "$uIdRaw" -ne "") {
+            try { $uIdNum = [long]$uIdRaw } catch { $uIdNum = 0L }
+        }
+        [void]$sortableStacks.Add([pscustomobject]@{
+            Stack     = $st
+            SiegeRank = $(if ($isSiege) { 0 } else { 1 })
+            Tier      = $tierNum
+            UnitIdNum = $uIdNum
+            OrigIdx   = $origIdx
+        })
+        $origIdx++
     }
 
-    $orderedStacks = New-Object 'System.Collections.Generic.List[object]'
-    foreach ($st in $siegeStacks) { [void]$orderedStacks.Add($st) }
-    foreach ($st in $otherStacks) { [void]$orderedStacks.Add($st) }
+    $orderedWrappers = @($sortableStacks | Sort-Object -Property SiegeRank, Tier, UnitIdNum, OrigIdx)
 
     $accUnits = 0
     $accLoad  = 0.0
     $unitsOut = New-Object 'System.Collections.Generic.List[hashtable]'
 
-    foreach ($st in $orderedStacks) {
+    foreach ($w in $orderedWrappers) {
         if ($accUnits -ge $slotCap) { break }
         $remLoad = [double]$requiredLoad - $accLoad
         if ($remLoad -le 0) { break }
 
+        $st     = $w.Stack
         $uCount = [int](Get-AutoFarmNodeField $st @("UnitCount", "unitCount", "Count", "count") 0)
         $uLoad  = [double](Get-AutoFarmNodeField $st @("UnitLoad", "unitLoad", "Load", "load") 0)
-        if ($uCount -le 0 -or $uLoad -le 0) { continue }
+        $effLoad = $uLoad * $bufFactor
+        if ($uCount -le 0 -or $uLoad -le 0 -or $effLoad -le 0 -or [double]::IsNaN($effLoad) -or [double]::IsInfinity($effLoad)) { continue }
 
-        $needUnits = [math]::Ceiling($remLoad / $uLoad)
+        $needUnits = [math]::Ceiling($remLoad / $effLoad)
         $capLeft   = [double]($slotCap - $accUnits)
         $take      = [int][math]::Min([double]$uCount, [math]::Min($capLeft, $needUnits))
         if ($take -gt 0) {
             $accUnits += $take
-            $accLoad  += ($take * $uLoad)
+            $accLoad  += ($take * $effLoad)
             $uId       = Get-AutoFarmNodeField $st @("UnitId", "unitId", "Id", "id") 0
             $uType     = [string](Get-AutoFarmNodeField $st @("UnitType", "unitType") "")
             $isSiegeV  = Get-AutoFarmNodeField $st @("IsSiege", "isSiege") $null
@@ -604,10 +632,18 @@ function Get-OptimalFarmTroopAllocation {
         }
     }
 
+    $estLoadVal = if ([double]::IsNaN($accLoad) -or $accLoad -le 0) {
+        0L
+    } elseif ([double]::IsInfinity($accLoad) -or $accLoad -ge [double][long]::MaxValue) {
+        [long]::MaxValue
+    } else {
+        [long][math]::Round($accLoad)
+    }
+
     return @{
         Units         = $unitsOut.ToArray()
         TotalUnits    = [int]$accUnits
-        EstimatedLoad = [long][math]::Round($accLoad)
+        EstimatedLoad = $estLoadVal
         RequiredLoad  = $requiredLoad
         SlotCap       = [int]$slotCap
     }

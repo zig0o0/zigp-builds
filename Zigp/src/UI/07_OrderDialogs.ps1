@@ -170,49 +170,6 @@ function Save-CoordCacheEntry([string]$srv, [int]$x, [int]$y, [string]$name, [st
     } catch {}
 }
 
-function New-OrderPerBoxDetailSkeleton {
-    param(
-        [string]$BoxName,
-        [string]$RoleId = "",
-        [string]$Server = "",
-        [double]$TaxPct = 8.0,
-        [double]$PlanFood = 0.0,
-        [double]$PlanWood = 0.0,
-        [double]$PlanStone = 0.0,
-        [double]$PlanGold = 0.0,
-        [double]$DeliveredFood = 0.0,
-        [double]$DeliveredWood = 0.0,
-        [double]$DeliveredStone = 0.0,
-        [double]$DeliveredGold = 0.0,
-        [string]$State = "PENDING",
-        [string]$UpdatedAt = ""
-    )
-    return @{
-        Box            = $BoxName
-        RoleId         = $RoleId
-        Server         = $Server
-        TaxPct         = [Math]::Round($TaxPct, 1)
-        PlanFood       = [Math]::Round([Math]::Max(0.0, $PlanFood), 2)
-        PlanWood       = [Math]::Round([Math]::Max(0.0, $PlanWood), 2)
-        PlanStone      = [Math]::Round([Math]::Max(0.0, $PlanStone), 2)
-        PlanGold       = [Math]::Round([Math]::Max(0.0, $PlanGold), 2)
-        DeliveredFood  = [Math]::Round([Math]::Max(0.0, $DeliveredFood), 4)
-        DeliveredWood  = [Math]::Round([Math]::Max(0.0, $DeliveredWood), 4)
-        DeliveredStone = [Math]::Round([Math]::Max(0.0, $DeliveredStone), 4)
-        DeliveredGold  = [Math]::Round([Math]::Max(0.0, $DeliveredGold), 4)
-        RunBaseFood    = [Math]::Round([Math]::Max(0.0, $DeliveredFood), 4)
-        RunBaseWood    = [Math]::Round([Math]::Max(0.0, $DeliveredWood), 4)
-        RunBaseStone   = [Math]::Round([Math]::Max(0.0, $DeliveredStone), 4)
-        RunBaseGold    = [Math]::Round([Math]::Max(0.0, $DeliveredGold), 4)
-        RunToken       = ""
-        State          = $State
-        LastError      = ""
-        UpdatedAt      = $UpdatedAt
-        RelaunchCount  = 0
-        LaunchedAt     = ""
-    }
-}
-
 function Load-RssOrdersFromDisk {
     $script:RssOrdersList.Clear()
     if (-not (Test-Path -LiteralPath $script:RssOrdersFile)) { return }
@@ -228,115 +185,33 @@ function Load-RssOrdersFromDisk {
                     if ($b) { $boxesArr += [string]$b }
                 }
             }
-            $taxPct    = if ($null -ne $item.TaxPct) { [double]$item.TaxPct } else { 8.0 }
-            $resvM     = if ($null -ne $item.ReserveM) { [Math]::Max(0.0, [double]$item.ReserveM) } else { 1.0 }
-            $srvNorm   = Normalize-ServerCode ([string]$item.Server)
-            $stStr     = if ($item.Status) { [string]$item.Status } else { "PENDING" }
-            $updAt     = if ($item.UpdatedAt) { [string]$item.UpdatedAt } else { "" }
-            $startAt   = if ($item.StartedAt) { [string]$item.StartedAt } else { "" }
-            $compAt    = if ($item.CompletedAt) { [string]$item.CompletedAt } else { "" }
-            $cancAt    = if ($item.CancelledAt) { [string]$item.CancelledAt } else { "" }
-            $recPid    = 0L
-            if ($null -ne $item.RecipientPlayerId) {
-                $tmpPid = 0L
-                if ([long]::TryParse(([string]$item.RecipientPlayerId).Trim(), [ref]$tmpPid) -and $tmpPid -gt 0) {
-                    $recPid = $tmpPid
-                } else {
-                    try {
-                        $dPid = [double]$item.RecipientPlayerId
-                        if ($dPid -gt 0) { $recPid = [long][Math]::Floor($dPid) }
-                    } catch {}
-                }
-            }
-
-            $perBoxList = New-Object System.Collections.ArrayList
-            $seenBoxMap = @{}
-            if ($null -ne $item.PerBoxDetails) {
-                foreach ($pb in @($item.PerBoxDetails)) {
-                    if ($null -eq $pb -or (-not $pb.Box)) { continue }
-                    $bn = [string]$pb.Box
-                    $seenBoxMap[$bn] = $true
-                    $pbEntry = @{
-                        Box            = $bn
-                        RoleId         = if ($pb.RoleId) { [string]$pb.RoleId } else { "" }
-                        Server         = if ($pb.Server) { Normalize-ServerCode ([string]$pb.Server) } else { $srvNorm }
-                        TaxPct         = if ($null -ne $pb.TaxPct) { [double]$pb.TaxPct } else { $taxPct }
-                        PlanFood       = if ($null -ne $pb.PlanFood)       { [double]$pb.PlanFood }       else { 0.0 }
-                        PlanWood       = if ($null -ne $pb.PlanWood)       { [double]$pb.PlanWood }       else { 0.0 }
-                        PlanStone      = if ($null -ne $pb.PlanStone)      { [double]$pb.PlanStone }      else { 0.0 }
-                        PlanGold       = if ($null -ne $pb.PlanGold)       { [double]$pb.PlanGold }       else { 0.0 }
-                        DeliveredFood  = if ($null -ne $pb.DeliveredFood)  { [double]$pb.DeliveredFood }  else { 0.0 }
-                        DeliveredWood  = if ($null -ne $pb.DeliveredWood)  { [double]$pb.DeliveredWood }  else { 0.0 }
-                        DeliveredStone = if ($null -ne $pb.DeliveredStone) { [double]$pb.DeliveredStone } else { 0.0 }
-                        DeliveredGold  = if ($null -ne $pb.DeliveredGold)  { [double]$pb.DeliveredGold }  else { 0.0 }
-                        RunBaseFood    = if ($null -ne $pb.RunBaseFood)    { [double]$pb.RunBaseFood }    else { 0.0 }
-                        RunBaseWood    = if ($null -ne $pb.RunBaseWood)    { [double]$pb.RunBaseWood }    else { 0.0 }
-                        RunBaseStone   = if ($null -ne $pb.RunBaseStone)   { [double]$pb.RunBaseStone }   else { 0.0 }
-                        RunBaseGold    = if ($null -ne $pb.RunBaseGold)    { [double]$pb.RunBaseGold }    else { 0.0 }
-                        RunToken       = if ($pb.RunToken)   { [string]$pb.RunToken }   else { "" }
-                        State          = if ($pb.State)      { [string]$pb.State }      else { $stStr }
-                        LastError      = if ($pb.LastError)  { [string]$pb.LastError }  else { "" }
-                        UpdatedAt      = if ($pb.UpdatedAt)  { [string]$pb.UpdatedAt }  else { $updAt }
-                        RelaunchCount  = if ($null -ne $pb.RelaunchCount) { [int]$pb.RelaunchCount } else { 0 }
-                        LaunchedAt     = if ($pb.LaunchedAt) { [string]$pb.LaunchedAt } else { "" }
-                    }
-                    [void]$perBoxList.Add($pbEntry)
-                }
-            }
-            foreach ($bn in $boxesArr) {
-                if (-not $seenBoxMap.ContainsKey($bn)) {
-                    $seenBoxMap[$bn] = $true
-                    $isSingleLegacy = ($boxesArr.Count -eq 1 -and $perBoxList.Count -eq 0)
-                    $skel = New-OrderPerBoxDetailSkeleton `
-                        -BoxName $bn `
-                        -Server $srvNorm `
-                        -TaxPct $taxPct `
-                        -PlanFood $(if ($isSingleLegacy) { [double]$item.TargetFood } else { 0.0 }) `
-                        -PlanWood $(if ($isSingleLegacy) { [double]$item.TargetWood } else { 0.0 }) `
-                        -PlanStone $(if ($isSingleLegacy) { [double]$item.TargetStone } else { 0.0 }) `
-                        -PlanGold $(if ($isSingleLegacy) { [double]$item.TargetGold } else { 0.0 }) `
-                        -DeliveredFood $(if ($isSingleLegacy) { [double]$item.DeliveredFood } else { 0.0 }) `
-                        -DeliveredWood $(if ($isSingleLegacy) { [double]$item.DeliveredWood } else { 0.0 }) `
-                        -DeliveredStone $(if ($isSingleLegacy) { [double]$item.DeliveredStone } else { 0.0 }) `
-                        -DeliveredGold $(if ($isSingleLegacy) { [double]$item.DeliveredGold } else { 0.0 }) `
-                        -State $stStr `
-                        -UpdatedAt $updAt
-                    [void]$perBoxList.Add($skel)
-                }
-            }
-            $pbArr = @()
-            foreach ($pbe in $perBoxList) { $pbArr += $pbe }
-
+            $taxPct = if ($null -ne $item.TaxPct) { [double]$item.TaxPct } else { 8.0 }
+            $resvM  = if ($null -ne $item.ReserveM) { [Math]::Max(0.0, [double]$item.ReserveM) } else { 1.0 }
             [void]$script:RssOrdersList.Add(@{
-                Id                = [string]$item.Id
-                CreatedAt         = [string]$item.CreatedAt
-                StartedAt         = $startAt
-                UpdatedAt         = $updAt
-                CompletedAt       = $compAt
-                CancelledAt       = $cancAt
-                Customer          = if ($item.Customer) { [string]$item.Customer } else { "" }
-                Server            = $srvNorm
-                CoordX            = if ($item.CoordX) { [string]$item.CoordX } else { "" }
-                CoordY            = if ($item.CoordY) { [string]$item.CoordY } else { "" }
-                RecipientPlayerId = $recPid
-                TaxPct            = $taxPct
-                ReserveM          = $resvM
-                TargetFood        = [double]$item.TargetFood
-                TargetWood        = [double]$item.TargetWood
-                TargetStone       = [double]$item.TargetStone
-                TargetGold        = [double]$item.TargetGold
-                NetFood           = if ($null -ne $item.NetFood)   { [double]$item.NetFood }   else { [Math]::Round([double]$item.TargetFood  * (1.0 - $taxPct / 100.0), 2) }
-                NetWood           = if ($null -ne $item.NetWood)   { [double]$item.NetWood }   else { [Math]::Round([double]$item.TargetWood  * (1.0 - $taxPct / 100.0), 2) }
-                NetStone          = if ($null -ne $item.NetStone)  { [double]$item.NetStone }  else { [Math]::Round([double]$item.TargetStone * (1.0 - $taxPct / 100.0), 2) }
-                NetGold           = if ($null -ne $item.NetGold)   { [double]$item.NetGold }   else { [Math]::Round([double]$item.TargetGold  * (1.0 - $taxPct / 100.0), 2) }
-                DeliveredFood     = [double]$item.DeliveredFood
-                DeliveredWood     = [double]$item.DeliveredWood
-                DeliveredStone    = [double]$item.DeliveredStone
-                DeliveredGold     = [double]$item.DeliveredGold
-                Boxes             = $boxesArr
-                PerBoxDetails     = $pbArr
-                Note              = if ($item.Note) { [string]$item.Note } else { "" }
-                Status            = $stStr
+                Id             = [string]$item.Id
+                CreatedAt      = [string]$item.CreatedAt
+                CompletedAt    = if ($item.CompletedAt) { [string]$item.CompletedAt } else { "" }
+                Customer       = if ($item.Customer) { [string]$item.Customer } else { "" }
+                Server         = Normalize-ServerCode ([string]$item.Server)
+                CoordX         = if ($item.CoordX) { [string]$item.CoordX } else { "" }
+                CoordY         = if ($item.CoordY) { [string]$item.CoordY } else { "" }
+                TaxPct         = $taxPct
+                ReserveM       = $resvM
+                TargetFood     = [double]$item.TargetFood
+                TargetWood     = [double]$item.TargetWood
+                TargetStone    = [double]$item.TargetStone
+                TargetGold     = [double]$item.TargetGold
+                NetFood        = if ($null -ne $item.NetFood)   { [double]$item.NetFood }   else { [Math]::Round([double]$item.TargetFood  * (1.0 - $taxPct / 100.0), 2) }
+                NetWood        = if ($null -ne $item.NetWood)   { [double]$item.NetWood }   else { [Math]::Round([double]$item.TargetWood  * (1.0 - $taxPct / 100.0), 2) }
+                NetStone       = if ($null -ne $item.NetStone)  { [double]$item.NetStone }  else { [Math]::Round([double]$item.TargetStone * (1.0 - $taxPct / 100.0), 2) }
+                NetGold        = if ($null -ne $item.NetGold)   { [double]$item.NetGold }   else { [Math]::Round([double]$item.TargetGold  * (1.0 - $taxPct / 100.0), 2) }
+                DeliveredFood  = [double]$item.DeliveredFood
+                DeliveredWood  = [double]$item.DeliveredWood
+                DeliveredStone = [double]$item.DeliveredStone
+                DeliveredGold  = [double]$item.DeliveredGold
+                Boxes          = $boxesArr
+                Note           = if ($item.Note) { [string]$item.Note } else { "" }
+                Status         = if ($item.Status) { [string]$item.Status } else { "ACTIVE" }
             })
         }
     } catch {}
@@ -349,7 +224,7 @@ function Save-RssOrdersToDisk {
         }
         $arr = @()
         foreach ($o in $script:RssOrdersList) { $arr += $o }
-        $json = if ($arr.Count -eq 0) { "[]" } else { ConvertTo-Json -InputObject @($arr) -Depth 8 }
+        $json = if ($arr.Count -eq 0) { "[]" } else { ConvertTo-Json -InputObject @($arr) -Depth 4 }
         [System.IO.File]::WriteAllText($script:RssOrdersFile, $json, (New-Object System.Text.UTF8Encoding($false)))
     } catch {}
 }
@@ -796,64 +671,6 @@ function Compute-RssOrderTransferPlan {
         } else { 0.0 }
     }
 
-    $shortCnt = 0
-    foreach ($rk in @("food", "wood", "stone", "gold")) {
-        if ($shortMap[$rk] -gt 0.001) { $shortCnt++ }
-    }
-
-    if ($shortCnt -eq 0) {
-        $propByRk = @{
-            "food"  = "SendFood"
-            "wood"  = "SendWood"
-            "stone" = "SendStone"
-            "gold"  = "SendGold"
-        }
-        foreach ($rk in @("food", "wood", "stone", "gold")) {
-            $sendProp = $propByRk[$rk]
-            $targetR  = [Math]::Round([double]$grossMap[$rk], 2)
-            $sumAlloc = 0.0
-            $allocBoxes = @()
-            foreach ($it in $sortedItems) {
-                $bName = if ($it.BoxSnap -and $it.BoxSnap.Box) { [string]$it.BoxSnap.Box } else { "" }
-                if ($bName -and $perBoxAlloc.ContainsKey($bName)) {
-                    $v = [double]$perBoxAlloc[$bName][$sendProp]
-                    if ($v -gt 0.0001) {
-                        $sumAlloc += $v
-                        $allocBoxes += $bName
-                    }
-                }
-            }
-            $sumAlloc = [Math]::Round($sumAlloc, 2)
-            $delta = [Math]::Round($targetR - $sumAlloc, 2)
-            if ([Math]::Abs($delta) -ge 0.009 -and $targetR -gt 0.0001) {
-                if ($allocBoxes.Count -gt 0) {
-                    $lastBk = $allocBoxes[-1]
-                    $cand = [Math]::Round([double]$perBoxAlloc[$lastBk][$sendProp] + $delta, 2)
-                    if ($cand -ge 0.0) {
-                        $perBoxAlloc[$lastBk][$sendProp] = $cand
-                    } else {
-                        $remDelta = $delta
-                        for ($bi = $allocBoxes.Count - 1; $bi -ge 0; $bi--) {
-                            $bk = $allocBoxes[$bi]
-                            $curV = [double]$perBoxAlloc[$bk][$sendProp]
-                            $nxtV = [Math]::Max(0.0, [Math]::Round($curV + $remDelta, 2))
-                            $applied = [Math]::Round($nxtV - $curV, 2)
-                            $perBoxAlloc[$bk][$sendProp] = $nxtV
-                            $remDelta = [Math]::Round($remDelta - $applied, 2)
-                            if ([Math]::Abs($remDelta) -lt 0.009) { break }
-                        }
-                    }
-                } elseif ($sortedItems.Count -gt 0) {
-                    $fbBk = if ($sortedItems[-1].BoxSnap -and $sortedItems[-1].BoxSnap.Box) { [string]$sortedItems[-1].BoxSnap.Box } else { "" }
-                    if ($fbBk -and $perBoxAlloc.ContainsKey($fbBk) -and $delta -gt 0.0) {
-                        $perBoxAlloc[$fbBk][$sendProp] = $delta
-                        $usedSet[$fbBk] = $true
-                    }
-                }
-            }
-        }
-    }
-
     foreach ($bk in @($perBoxAlloc.Keys)) {
         $ba = $perBoxAlloc[$bk]
         $ba.SendTotM = [Math]::Round($ba.SendFood + $ba.SendWood + $ba.SendStone + $ba.SendGold, 2)
@@ -864,6 +681,10 @@ function Compute-RssOrderTransferPlan {
     $netTot   = [Math]::Round($netMap["food"]       + $netMap["wood"]       + $netMap["stone"]       + $netMap["gold"],       2)
     $grossTot = [Math]::Round($grossMap["food"]     + $grossMap["wood"]     + $grossMap["stone"]     + $grossMap["gold"],     2)
     $taxTot   = [Math]::Max(0.0, [Math]::Round($grossTot - $netTot, 2))
+    $shortCnt = 0
+    foreach ($rk in @("food", "wood", "stone", "gold")) {
+        if ($shortMap[$rk] -gt 0.001) { $shortCnt++ }
+    }
 
     $effTaxPct = if ($grossTot -gt 0.01) {
         [Math]::Max(0.0, [Math]::Round(($taxTot / $grossTot) * 100.0, 1))
@@ -1091,20 +912,7 @@ function Show-CreateOrderDialog {
     )
 
     Load-OrderPrefsFromDisk
-    if ($null -eq $EditOrder -or $null -eq $script:RssOrdersList -or $script:RssOrdersList.Count -eq 0) {
-        Load-RssOrdersFromDisk
-    }
-    if ($null -ne $EditOrder -and $EditOrder.Id) {
-        for ($li = 0; $li -lt $script:RssOrdersList.Count; $li++) {
-            $candOrd = $script:RssOrdersList[$li]
-            if ($null -ne $candOrd -and [string]$candOrd.Id -eq [string]$EditOrder.Id) {
-                if (-not [object]::ReferenceEquals($candOrd, $EditOrder)) {
-                    $script:RssOrdersList[$li] = $EditOrder
-                }
-                break
-            }
-        }
-    }
+    Load-RssOrdersFromDisk
     $isEdit = ($null -ne $EditOrder)
 
     $selectedBoxNames = @(Get-SelectedBoxesForOrderDialog $EditOrder $ExplicitBoxes)
@@ -1672,26 +1480,17 @@ function Show-CreateOrderDialog {
     $btnSaveOpenOrder.Anchor = "Bottom, Left"
     $dlg.Controls.Add($btnSaveOpenOrder)
 
-    $btnExecuteOrder = New-MinimalButton (U "Th\u1ef1c Hi\u1ec7n") ($dlg.ClientSize.Width - 238) $btnY 116 34 $true
-    $btnExecuteOrder.Anchor = "Bottom, Right"
-    $dlg.Controls.Add($btnExecuteOrder)
+    $btnSaveOrder = New-MinimalButton (U "L\u01b0u \u0110\u01a1n") ($dlg.ClientSize.Width - 234) $btnY 118 34 $true
+    $btnSaveOrder.Anchor = "Bottom, Right"
+    $dlg.Controls.Add($btnSaveOrder)
 
-    $btnCancelOrder = New-MinimalButton (U "H\u1ee7y \u0110\u01a1n") ($dlg.ClientSize.Width - 114) $btnY 98 34 $false
-    $btnCancelOrder.Anchor = "Bottom, Right"
-    $dlg.Controls.Add($btnCancelOrder)
-
-    $dlg.AcceptButton = $null
-    $dlg.CancelButton = $null
+    $btnCloseOrder = New-MinimalButton (U "\u0110\u00f3ng") ($dlg.ClientSize.Width - 108) $btnY 92 34 $false
+    $btnCloseOrder.Anchor = "Bottom, Right"
+    $dlg.Controls.Add($btnCloseOrder)
 
     # ==========================================================================
     # DIALOG CONTEXT & LIVE REFRESH LOGIC (NO .GetNewClosure() SCOPING TRAPS)
     # ==========================================================================
-    $initRecPid = 0L
-    if ($isEdit -and $null -ne $EditOrder.RecipientPlayerId) {
-        [void][long]::TryParse(([string]$EditOrder.RecipientPlayerId).Trim(), [ref]$initRecPid)
-    }
-    $initCoordKey = if ($isEdit) { (([string]$EditOrder.CoordX).Trim() + "|" + ([string]$EditOrder.CoordY).Trim()) } else { "" }
-
     $script:OrdDlgCtx = @{
         Syncing            = $false
         IsEdit             = $isEdit
@@ -1702,8 +1501,6 @@ function Show-CreateOrderDialog {
         SelectedSnaps      = $selectedSnaps
         SelectedBoxItems   = $selectedBoxItems
         LastFocusedRssKind = ""
-        ResolvedPlayerId   = $initRecPid
-        ResolvedCoordKey   = $initCoordKey
         RssInputs          = $rssInputs
         RssAvailLabels     = $rssAvailLabels
         NumReserve         = $numReserve
@@ -1719,22 +1516,7 @@ function Show-CreateOrderDialog {
         SumAvailLbls       = $sumAvailLbls
         SumGrossLbls       = $sumGrossLbls
         SumNetLbls         = $sumNetLbls
-        BtnSaveOpenOrder   = $btnSaveOpenOrder
-        BtnExecuteOrder    = $btnExecuteOrder
-        BtnCancelOrder     = $btnCancelOrder
     }
-
-    $resetCoordPidIfChanged = {
-        $c = $script:OrdDlgCtx
-        if (-not $c) { return }
-        $curKey = $c.TbCoordX.Text.Trim() + "|" + $c.TbCoordY.Text.Trim()
-        if ($c.ResolvedCoordKey -and $curKey -ne $c.ResolvedCoordKey) {
-            $c.ResolvedPlayerId = 0L
-            $c.ResolvedCoordKey = ""
-        }
-    }
-    $tbCoordX.Add_TextChanged($resetCoordPidIfChanged)
-    $tbCoordY.Add_TextChanged($resetCoordPidIfChanged)
 
     $script:OrdDlgCtx.RefreshUi = {
         $ctx = $script:OrdDlgCtx
@@ -1935,11 +1717,6 @@ function Show-CreateOrderDialog {
                         $dispName = "[" + $res.Alliance + "] " + $dispName
                     }
                     $cOrd.TbCust.Text = $dispName
-                    $pidFound = 0L
-                    if ($res.PlayerId -and [long]::TryParse(([string]$res.PlayerId).Trim(), [ref]$pidFound) -and $pidFound -gt 0) {
-                        $cOrd.ResolvedPlayerId = $pidFound
-                        $cOrd.ResolvedCoordKey = $cOrd.TbCoordX.Text.Trim() + "|" + $cOrd.TbCoordY.Text.Trim()
-                    }
                     $chInfo = if ($res.CityHall -gt 0) { " | CH " + $res.CityHall } else { "" }
                     $cOrd.LblLookupStatus.Text = (U "\u2713 \u0110\u00e3 t\u00ecm th\u1ea5y: ") + $dispName + $chInfo + " (X:" + $res.X + " Y:" + $res.Y + " - " + $res.Source + ")"
                     $cOrd.LblLookupStatus.ForeColor = [System.Drawing.Color]::FromArgb(74, 222, 128)
@@ -2063,151 +1840,8 @@ function Show-CreateOrderDialog {
         }
     })
 
-    $script:OrdDlgCtx.ResolveRecipientPidSync = {
-        param([string]$srvCode, [string]$cxStr, [string]$cyStr, [long]$curPid)
-        if ($curPid -gt 0) { return $curPid }
-        $qx = 0; $qy = 0
-        if ((-not ($cxStr -match '^\d+$')) -or (-not ($cyStr -match '^\d+$'))) { return 0L }
-        $qx = [int]$cxStr; $qy = [int]$cyStr
-        if ($qx -lt 0 -or $qx -gt 1200 -or $qy -lt 0 -or $qy -gt 1200) { return 0L }
-        $sc = Normalize-ServerCode $srvCode
-        $ctxLocal = $script:OrdDlgCtx
-        if ($ctxLocal -and $ctxLocal.SelectedBoxItems) {
-            foreach ($bi in @($ctxLocal.SelectedBoxItems)) {
-                $ce = $bi.CharEntry
-                if ($ce -and ((-not $sc) -or $ce.Server -eq $sc) -and $ce.PosX -gt 0 -and $ce.PosY -gt 0) {
-                    if ([Math]::Abs([int]$ce.PosX - $qx) -le 2 -and [Math]::Abs([int]$ce.PosY - $qy) -le 2) {
-                        $pChk = 0L
-                        if ($ce.RoleId -and [long]::TryParse(([string]$ce.RoleId).Trim(), [ref]$pChk) -and $pChk -gt 0) {
-                            return $pChk
-                        }
-                    }
-                }
-            }
-        }
-        $cMap = Load-CoordCacheFromDisk
-        $ck = "${sc}_${qx}_${qy}"
-        if ($cMap.ContainsKey($ck)) {
-            $pExact = 0L
-            if ($cMap[$ck].PlayerId -and [long]::TryParse(([string]$cMap[$ck].PlayerId).Trim(), [ref]$pExact) -and $pExact -gt 0) {
-                return $pExact
-            }
-        }
-        foreach ($v in $cMap.Values) {
-            if (((-not $sc) -or $v.Server -eq $sc) -and [Math]::Abs([int]$v.X - $qx) -le 2 -and [Math]::Abs([int]$v.Y - $qy) -le 2) {
-                $pNear = 0L
-                if ($v.PlayerId -and [long]::TryParse(([string]$v.PlayerId).Trim(), [ref]$pNear) -and $pNear -gt 0) {
-                    return $pNear
-                }
-            }
-        }
-        return 0L
-    }
-
-    $script:OrdDlgCtx.BuildPerBoxDetailsFromPlan = {
-        param([array]$pickedBoxes, $plan, [hashtable]$existingOrd, [string]$defaultState, [string]$nowTs)
-        $existingByBox = @{}
-        $existingOrder = New-Object System.Collections.ArrayList
-        if ($null -ne $existingOrd -and $null -ne $existingOrd.PerBoxDetails) {
-            foreach ($ep in @($existingOrd.PerBoxDetails)) {
-                if ($null -ne $ep -and $ep.Box) {
-                    $ek = ([string]$ep.Box).ToLowerInvariant()
-                    $existingByBox[$ek] = $ep
-                    [void]$existingOrder.Add($ep)
-                }
-            }
-        }
-        $pickedSet = @{}
-        foreach ($bn in @($pickedBoxes)) {
-            if ($bn) { $pickedSet[$bn.ToLowerInvariant()] = $true }
-        }
-        $itemByBox = @{}
-        if ($script:OrdDlgCtx -and $script:OrdDlgCtx.SelectedBoxItems) {
-            foreach ($bi in @($script:OrdDlgCtx.SelectedBoxItems)) {
-                if ($bi.BoxSnap -and $bi.BoxSnap.Box) {
-                    $itemByBox[([string]$bi.BoxSnap.Box).ToLowerInvariant()] = $bi.CharEntry
-                }
-            }
-        }
-        $outArr = @()
-        foreach ($bn in @($pickedBoxes)) {
-            if (-not $bn) { continue }
-            $bk = $bn.ToLowerInvariant()
-            $ce = if ($itemByBox.ContainsKey($bk)) { $itemByBox[$bk] } else { $null }
-            $ba = if ($plan -and $plan.PerBoxAlloc -and $plan.PerBoxAlloc.ContainsKey($bn)) { $plan.PerBoxAlloc[$bn] } else { $null }
-            $pF = if ($ba) { [double]$ba.SendFood }  else { 0.0 }
-            $pW = if ($ba) { [double]$ba.SendWood }  else { 0.0 }
-            $pS = if ($ba) { [double]$ba.SendStone } else { 0.0 }
-            $pG = if ($ba) { [double]$ba.SendGold }  else { 0.0 }
-            $rId = if ($ce -and $ce.RoleId) { [string]$ce.RoleId } else { "" }
-            $srv = if ($ce -and $ce.Server) { [string]$ce.Server } elseif ($script:OrdDlgCtx) { [string]$script:OrdDlgCtx.DominantSrv } else { "" }
-            $txP = if ($ce -and $null -ne $ce.TaxPct) { [double]$ce.TaxPct } elseif ($plan) { [double]$plan.EffectiveTax } else { 8.0 }
-
-            if ($existingByBox.ContainsKey($bk)) {
-                $ex = $existingByBox[$bk]
-                $ex.RoleId    = if ($rId) { $rId } else { [string]$ex.RoleId }
-                $ex.Server    = if ($srv) { $srv } else { [string]$ex.Server }
-                $ex.TaxPct    = [Math]::Round($txP, 1)
-                $ex.PlanFood  = [Math]::Round($pF, 2)
-                $ex.PlanWood  = [Math]::Round($pW, 2)
-                $ex.PlanStone = [Math]::Round($pS, 2)
-                $ex.PlanGold  = [Math]::Round($pG, 2)
-                if ($defaultState -eq "CANCELLED" -and $ex.State -notin @("DONE", "REASSIGNED")) {
-                    $ex.State     = "CANCELLED"
-                    $ex.UpdatedAt = $nowTs
-                }
-                $outArr += $ex
-            } else {
-                $outArr += (New-OrderPerBoxDetailSkeleton `
-                    -BoxName $bn -RoleId $rId -Server $srv -TaxPct $txP `
-                    -PlanFood $pF -PlanWood $pW -PlanStone $pS -PlanGold $pG `
-                    -State $defaultState -UpdatedAt $nowTs)
-            }
-        }
-        foreach ($ep in $existingOrder) {
-            $ek = ([string]$ep.Box).ToLowerInvariant()
-            if ($pickedSet.ContainsKey($ek)) { continue }
-            if (Get-Command Disable-BoxDirectAutoOrderSave -ErrorAction SilentlyContinue) {
-                Disable-BoxDirectAutoOrderSave ([string]$ep.Box)
-            } else {
-                $rmSvDir = Join-Path $AccountsRoot ([string]$ep.Box + "\save")
-                if ([System.IO.Directory]::Exists($rmSvDir)) {
-                    foreach ($rmFn in @("autoorder.on", "autoorder_cfg.txt")) {
-                        $rmFp = Join-Path $rmSvDir $rmFn
-                        try { if ([System.IO.File]::Exists($rmFp)) { Remove-Item -LiteralPath $rmFp -Force -ErrorAction SilentlyContinue } } catch {}
-                    }
-                }
-            }
-            $delSumEp = [double]$ep.DeliveredFood + [double]$ep.DeliveredWood + [double]$ep.DeliveredStone + [double]$ep.DeliveredGold
-            if ($delSumEp -gt 0.0001 -or ([string]$ep.State -in @("DONE", "REASSIGNED", "CANCELLED"))) {
-                if ([string]$ep.State -notin @("DONE", "REASSIGNED", "CANCELLED")) {
-                    $ep.State     = if ($defaultState -eq "CANCELLED") { "CANCELLED" } else { "REASSIGNED" }
-                    $ep.UpdatedAt = $nowTs
-                }
-                $outArr += $ep
-            }
-        }
-        return ,$outArr
-    }
-
-    $script:OrdDlgCtx.RecomputeDeliveredTotalsFromPerBox = {
-        param([hashtable]$ord)
-        if ($null -eq $ord -or $null -eq $ord.PerBoxDetails -or @($ord.PerBoxDetails).Count -eq 0) { return }
-        $sumF = 0.0; $sumW = 0.0; $sumS = 0.0; $sumG = 0.0
-        foreach ($pb in @($ord.PerBoxDetails)) {
-            if ($null -eq $pb) { continue }
-            $sumF += [double]$pb.DeliveredFood
-            $sumW += [double]$pb.DeliveredWood
-            $sumS += [double]$pb.DeliveredStone
-            $sumG += [double]$pb.DeliveredGold
-        }
-        $ord.DeliveredFood  = [Math]::Round($sumF, 2)
-        $ord.DeliveredWood  = [Math]::Round($sumW, 2)
-        $ord.DeliveredStone = [Math]::Round($sumS, 2)
-        $ord.DeliveredGold  = [Math]::Round($sumG, 2)
-    }
-
-    $script:OrdDlgCtx.SaveOpenOrderCore = {
+    $script:OrdDlgCtx.SaveOrderCore = {
+        param([bool]$openBoxesNow)
         $ctx = $script:OrdDlgCtx
         if (-not $ctx) { return $false }
 
@@ -2229,458 +1863,101 @@ function Show-CreateOrderDialog {
 
         $cx = $ctx.TbCoordX.Text.Trim()
         $cy = $ctx.TbCoordY.Text.Trim()
-        $isActiveEdit = ($ctx.IsEdit -and $ctx.EditOrder.Status -eq "ACTIVE")
-        if ($isActiveEdit) {
-            if ((-not ($cx -match '^\d+$')) -or (-not ($cy -match '^\d+$')) -or [int]$cx -lt 0 -or [int]$cx -gt 1200 -or [int]$cy -lt 0 -or [int]$cy -gt 1200) {
-                [System.Windows.Forms.MessageBox]::Show(
-                    (U "\u0110\u01a1n \u0111ang giao c\u1ea7n T\u1ecda \u0111\u1ed9 X, Y h\u1ee3p l\u1ec7 (0..1200)!"),
-                    (U "Thi\u1ebfu t\u1ecda \u0111\u1ed9 nh\u1eadn")
-                ) | Out-Null
-                return $false
-            }
-        }
-
         $custName = $ctx.TbCust.Text.Trim()
+        if ((-not $custName) -and $cx -and $cy) {
+            & $ctx.DoCoordinateSearch
+            $custName = $ctx.TbCust.Text.Trim()
+        }
         if (-not $custName) {
             $custName = if ($cx -or $cy) { "Toa do ($cx,$cy)" } else { ("Don " + $ctx.OrderIdVal) }
         }
-        $resolvedPid = & $ctx.ResolveRecipientPidSync $ctx.DominantSrv $cx $cy ([long]$ctx.ResolvedPlayerId)
-        $ctx.ResolvedPlayerId = $resolvedPid
 
         $script:OrderPrefs.ReservePerBoxM = $resvM
         Save-OrderPrefsToDisk
 
         $pickedBoxes = if ($plan.OptimalBoxes -and $plan.OptimalBoxes.Count -gt 0) { @($plan.OptimalBoxes) } else { @($ctx.SelectedBoxNames) }
-        $nowStr = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
 
         if ($ctx.IsEdit) {
             $ed = $ctx.EditOrder
-            if ($isActiveEdit -and (Get-Command Invoke-OrderDeliveryLogPollStep -ErrorAction SilentlyContinue)) {
-                try { [void](Invoke-OrderDeliveryLogPollStep) } catch {}
+            $ed.Customer    = $custName
+            $ed.Server      = $ctx.DominantSrv
+            $ed.CoordX      = $cx
+            $ed.CoordY      = $cy
+            $ed.TaxPct      = $plan.EffectiveTax
+            $ed.ReserveM    = $resvM
+            $ed.TargetFood  = [double]$plan.GrossMap["food"]
+            $ed.TargetWood  = [double]$plan.GrossMap["wood"]
+            $ed.TargetStone = [double]$plan.GrossMap["stone"]
+            $ed.TargetGold  = [double]$plan.GrossMap["gold"]
+            $ed.NetFood     = [double]$plan.NetMap["food"]
+            $ed.NetWood     = [double]$plan.NetMap["wood"]
+            $ed.NetStone    = [double]$plan.NetMap["stone"]
+            $ed.NetGold     = [double]$plan.NetMap["gold"]
+            $ed.Boxes       = $pickedBoxes
+            $ed.Note        = $ctx.TbNote.Text.Trim()
+            $savedOrd       = $ed
+        } else {
+            $savedOrd = @{
+                Id             = $ctx.OrderIdVal
+                CreatedAt      = (Get-Date -Format "yyyy-MM-dd HH:mm:ss")
+                CompletedAt    = ""
+                Customer       = $custName
+                Server         = $ctx.DominantSrv
+                CoordX         = $cx
+                CoordY         = $cy
+                TaxPct         = $plan.EffectiveTax
+                ReserveM       = $resvM
+                TargetFood     = [double]$plan.GrossMap["food"]
+                TargetWood     = [double]$plan.GrossMap["wood"]
+                TargetStone    = [double]$plan.GrossMap["stone"]
+                TargetGold     = [double]$plan.GrossMap["gold"]
+                NetFood        = [double]$plan.NetMap["food"]
+                NetWood        = [double]$plan.NetMap["wood"]
+                NetStone       = [double]$plan.NetMap["stone"]
+                NetGold        = [double]$plan.NetMap["gold"]
+                DeliveredFood  = 0.0
+                DeliveredWood  = 0.0
+                DeliveredStone = 0.0
+                DeliveredGold  = 0.0
+                Boxes          = $pickedBoxes
+                Note           = $ctx.TbNote.Text.Trim()
+                Status         = "ACTIVE"
             }
-            $ed.UpdatedAt         = $nowStr
-            $ed.Customer          = $custName
-            $ed.Server            = $ctx.DominantSrv
-            $ed.CoordX            = $cx
-            $ed.CoordY            = $cy
-            $ed.RecipientPlayerId = $resolvedPid
-            $ed.TaxPct            = $plan.EffectiveTax
-            $ed.ReserveM          = $resvM
-            $ed.TargetFood        = [double]$plan.GrossMap["food"]
-            $ed.TargetWood        = [double]$plan.GrossMap["wood"]
-            $ed.TargetStone       = [double]$plan.GrossMap["stone"]
-            $ed.TargetGold        = [double]$plan.GrossMap["gold"]
-            $ed.NetFood           = [double]$plan.NetMap["food"]
-            $ed.NetWood           = [double]$plan.NetMap["wood"]
-            $ed.NetStone          = [double]$plan.NetMap["stone"]
-            $ed.NetGold           = [double]$plan.NetMap["gold"]
-            $ed.Boxes             = $pickedBoxes
-            $ed.Note              = $ctx.TbNote.Text.Trim()
-            if (-not $isActiveEdit) {
-                $ed.Status = "PENDING"
-                $ed.PerBoxDetails = & $ctx.BuildPerBoxDetailsFromPlan $pickedBoxes $plan $ed "PENDING" $nowStr
+            $script:RssOrdersList.Insert(0, $savedOrd)
+        }
+
+        Save-RssOrdersToDisk
+        Write-AppLog "DON_HANG" (
+            (U "\u0110\u00e3 l\u01b0u \u0111\u01a1n [") + $savedOrd.Id + "] -> " + $custName +
+            (U " | Kh\u00e1ch nh\u1eadn: ") + (Format-RssMillionShort ([double]$plan.NetTot)) +
+            (U " | Xu\u1ea5t \u0111\u00e3 b\u00f9 thu\u1ebf: ") + (Format-RssMillionShort ([double]$plan.GrossTot)) +
+            (U " (Gi\u1eef l\u1ea1i ") + (Format-RssMillionShort $resvM) + "/Box | " + $pickedBoxes.Count + " Box)"
+        )
+
+        if ($openBoxesNow -and $pickedBoxes.Count -gt 0) {
+            if (Get-Command Start-SelectedBoxesStaggered -ErrorAction SilentlyContinue) {
+                Start-SelectedBoxesStaggered @($pickedBoxes)
             } else {
-                $ed.PerBoxDetails = & $ctx.BuildPerBoxDetailsFromPlan $pickedBoxes $plan $ed "INIT" $nowStr
+                foreach ($bx in $pickedBoxes) { Launch-AccountBox $bx }
             }
-            & $ctx.RecomputeDeliveredTotalsFromPerBox $ed
-            for ($li = 0; $li -lt $script:RssOrdersList.Count; $li++) {
-                $candOrd = $script:RssOrdersList[$li]
-                if ($null -ne $candOrd -and [string]$candOrd.Id -eq [string]$ed.Id) {
-                    if (-not [object]::ReferenceEquals($candOrd, $ed)) {
-                        $script:RssOrdersList[$li] = $ed
-                    }
-                    break
-                }
-            }
-            $savedOrd = $ed
-        } else {
-            $pbArr = & $ctx.BuildPerBoxDetailsFromPlan $pickedBoxes $plan $null "PENDING" $nowStr
-            $savedOrd = @{
-                Id                = $ctx.OrderIdVal
-                CreatedAt         = $nowStr
-                StartedAt         = ""
-                UpdatedAt         = $nowStr
-                CompletedAt       = ""
-                CancelledAt       = ""
-                Customer          = $custName
-                Server            = $ctx.DominantSrv
-                CoordX            = $cx
-                CoordY            = $cy
-                RecipientPlayerId = $resolvedPid
-                TaxPct            = $plan.EffectiveTax
-                ReserveM          = $resvM
-                TargetFood        = [double]$plan.GrossMap["food"]
-                TargetWood        = [double]$plan.GrossMap["wood"]
-                TargetStone       = [double]$plan.GrossMap["stone"]
-                TargetGold        = [double]$plan.GrossMap["gold"]
-                NetFood           = [double]$plan.NetMap["food"]
-                NetWood           = [double]$plan.NetMap["wood"]
-                NetStone          = [double]$plan.NetMap["stone"]
-                NetGold           = [double]$plan.NetMap["gold"]
-                DeliveredFood     = 0.0
-                DeliveredWood     = 0.0
-                DeliveredStone    = 0.0
-                DeliveredGold     = 0.0
-                Boxes             = $pickedBoxes
-                PerBoxDetails     = $pbArr
-                Note              = $ctx.TbNote.Text.Trim()
-                Status            = "PENDING"
-            }
-            $script:RssOrdersList.Insert(0, $savedOrd)
-        }
-
-        if ($isActiveEdit -and (Get-Command Start-RssOrderExecution -ErrorAction SilentlyContinue)) {
-            [void](Start-RssOrderExecution -Order $savedOrd)
-        } else {
-            Save-RssOrdersToDisk
-            if (Get-Command Write-AppLog -ErrorAction SilentlyContinue) {
-                Write-AppLog "DON_HANG" (
-                    (U "\u0110\u00e3 l\u01b0u \u0111\u01a1n ch\u1edd [") + $savedOrd.Id + "] -> " + $custName +
-                    (U " | Kh\u00e1ch nh\u1eadn: ") + (Format-RssMillionShort ([double]$plan.NetTot)) +
-                    (U " | Xu\u1ea5t \u0111\u00e3 b\u00f9 thu\u1ebf: ") + (Format-RssMillionShort ([double]$plan.GrossTot)) +
-                    (U " (Gi\u1eef l\u1ea1i ") + (Format-RssMillionShort $resvM) + "/Box | " + $pickedBoxes.Count + " Box)"
-                )
-            }
-            if ($pickedBoxes.Count -gt 0) {
-                if (Get-Command Start-SelectedBoxesStaggered -ErrorAction SilentlyContinue) {
-                    Start-SelectedBoxesStaggered @($pickedBoxes)
-                } else {
-                    foreach ($bx in $pickedBoxes) { Launch-AccountBox $bx }
-                }
-            }
-        }
-        Refresh-AllBoxesGrid
-        if ($script:OrderHistoryRefreshCallback -is [scriptblock]) {
-            try { & $script:OrderHistoryRefreshCallback } catch {}
+            Refresh-AllBoxesGrid
         }
         return $true
     }
 
-    $script:OrdDlgCtx.ExecuteOrderCore = {
-        $ctx = $script:OrdDlgCtx
-        if (-not $ctx) { return $false }
-
-        $resvM = [Math]::Max(0.0, [Math]::Round([double]$ctx.NumReserve.Value, 2))
-        $netReq = @{
-            food  = [Math]::Max(0.0, [Math]::Round([double]$ctx.RssInputs["food"].Value,  2))
-            wood  = [Math]::Max(0.0, [Math]::Round([double]$ctx.RssInputs["wood"].Value,  2))
-            stone = [Math]::Max(0.0, [Math]::Round([double]$ctx.RssInputs["stone"].Value, 2))
-            gold  = [Math]::Max(0.0, [Math]::Round([double]$ctx.RssInputs["gold"].Value,  2))
+    $btnSaveOrder.Add_Click({
+        if ($script:OrdDlgCtx -and (& $script:OrdDlgCtx.SaveOrderCore $false)) {
+            $dlg.DialogResult = [System.Windows.Forms.DialogResult]::OK
+            $dlg.Close()
         }
-        $plan = Compute-RssOrderTransferPlan -BoxItems $ctx.SelectedBoxItems -NetReqMap $netReq -ReservePerBoxM $resvM
-        if ($plan.NetTot -le 0.001) {
-            [System.Windows.Forms.MessageBox]::Show(
-                (U "Vui l\u00f2ng nh\u1eadp ho\u1eb7c b\u1ea5m [+] ch\u1ecdn s\u1ed1 l\u01b0\u1ee3ng T\u00e0i nguy\u00ean kh\u00e1ch nh\u1eadn (> 0M)!"),
-                (U "Thi\u1ebfu s\u1ed1 l\u01b0\u1ee3ng T\u00e0i nguy\u00ean")
-            ) | Out-Null
-            return $false
-        }
-
-        $pickedBoxes = if ($plan.OptimalBoxes -and $plan.OptimalBoxes.Count -gt 0) { @($plan.OptimalBoxes) } else { @($ctx.SelectedBoxNames) }
-        if ($pickedBoxes.Count -lt 1) {
-            [System.Windows.Forms.MessageBox]::Show(
-                (U "Vui l\u00f2ng ch\u1ecdn \u00edt nh\u1ea5t 1 Box \u0111\u1ec3 th\u1ef1c hi\u1ec7n \u0111\u01a1n!"),
-                (U "Thi\u1ebfu Box th\u1ef1c hi\u1ec7n")
-            ) | Out-Null
-            return $false
-        }
-
-        $cx = $ctx.TbCoordX.Text.Trim()
-        $cy = $ctx.TbCoordY.Text.Trim()
-        if ((-not ($cx -match '^\d+$')) -or (-not ($cy -match '^\d+$')) -or [int]$cx -lt 0 -or [int]$cx -gt 1200 -or [int]$cy -lt 0 -or [int]$cy -gt 1200) {
-            [System.Windows.Forms.MessageBox]::Show(
-                (U "Vui l\u00f2ng nh\u1eadp T\u1ecda \u0111\u1ed9 X v\u00e0 Y h\u1ee3p l\u1ec7 (s\u1ed1 nguy\u00ean 0..1200) tr\u01b0\u1edbc khi b\u1ea5m [Th\u1ef1c Hi\u1ec7n]!"),
-                (U "Thi\u1ebfu t\u1ecda \u0111\u1ed9 nh\u1eadn")
-            ) | Out-Null
-            return $false
-        }
-
-        if ($plan.ShortCount -gt 0) {
-            $shortLines = @()
-            $shortMapNames = @{ food = (U "L\u00faa"); wood = (U "G\u1ed7"); stone = (U "\u0110\u00e1"); gold = (U "V\u00e0ng") }
-            foreach ($rk in @("food", "wood", "stone", "gold")) {
-                if ([double]$plan.ShortMap[$rk] -gt 0.001) {
-                    $shortLines += ("- " + $shortMapNames[$rk] + (U ": thi\u1ebfu ") + (Format-RssMillionShort ([double]$plan.ShortMap[$rk])))
-                }
-            }
-            $shortAns = [System.Windows.Forms.MessageBox]::Show(
-                ((U "Kho kh\u1ea3 d\u1ee5ng hi\u1ec7n ch\u01b0a \u0111\u1ee7 cho to\u00e0n b\u1ed9 \u0111\u01a1n:`n") + ($shortLines -join "`n") + (U "`n`nB\u1ea1n v\u1eabn mu\u1ed1n [Th\u1ef1c Hi\u1ec7n] \u0111\u01a1n? C\u00e1c Box s\u1ebd giao ph\u1ea7n hi\u1ec7n c\u00f3 v\u00e0 ti\u1ebfp t\u1ee5c giao khi c\u00f3 th\u00eam t\u00e0i nguy\u00ean.")),
-                (U "X\u00e1c nh\u1eadn thi\u1ebfu t\u00e0i nguy\u00ean"),
-                [System.Windows.Forms.MessageBoxButtons]::YesNo,
-                [System.Windows.Forms.MessageBoxIcon]::Warning
-            )
-            if ($shortAns -ne [System.Windows.Forms.DialogResult]::Yes) { return $false }
-        }
-
-        if (Get-Command Get-ActiveOrderBoxConflict -ErrorAction SilentlyContinue) {
-            $conflicts = @(Get-ActiveOrderBoxConflict -BoxNames @($pickedBoxes) -ExcludeOrderId $ctx.OrderIdVal)
-            if ($conflicts.Count -gt 0) {
-                $confParts = @()
-                foreach ($cf in $conflicts) {
-                    $confParts += ("- " + $cf.OrderId + ": " + (@($cf.ConflictingBoxes) -join ", "))
-                }
-                $confAns = [System.Windows.Forms.MessageBox]::Show(
-                    ((U "C\u00e1c Box sau \u0111ang ch\u1ea1y \u0111\u01a1n giao t\u00e0i nguy\u00ean kh\u00e1c:`n") + ($confParts -join "`n") + (U "`n`nChuy\u1ec3n c\u00e1c Box n\u00e0y sang \u0111\u01a1n m\u1edbi [") + $ctx.OrderIdVal + "]?"),
-                    (U "Xung \u0111\u1ed9t Box \u0111ang giao"),
-                    [System.Windows.Forms.MessageBoxButtons]::YesNo,
-                    [System.Windows.Forms.MessageBoxIcon]::Warning
-                )
-                if ($confAns -ne [System.Windows.Forms.DialogResult]::Yes) { return $false }
-                if (Get-Command Resolve-ActiveOrderBoxConflicts -ErrorAction SilentlyContinue) {
-                    [void](Resolve-ActiveOrderBoxConflicts -BoxNames @($pickedBoxes) -ExcludeOrderId $ctx.OrderIdVal -AutoConfirm)
-                }
-            }
-        }
-
-        $custName = $ctx.TbCust.Text.Trim()
-        if (-not $custName) {
-            $custName = "Toa do ($cx,$cy)"
-        }
-        $resolvedPid = & $ctx.ResolveRecipientPidSync $ctx.DominantSrv $cx $cy ([long]$ctx.ResolvedPlayerId)
-        $ctx.ResolvedPlayerId = $resolvedPid
-
-        $script:OrderPrefs.ReservePerBoxM = $resvM
-        Save-OrderPrefsToDisk
-
-        $nowStr = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
-        $insertedNew = $false
-        if ($ctx.IsEdit) {
-            $ed = $ctx.EditOrder
-            if ($ed.Status -eq "ACTIVE" -and (Get-Command Invoke-OrderDeliveryLogPollStep -ErrorAction SilentlyContinue)) {
-                try { [void](Invoke-OrderDeliveryLogPollStep) } catch {}
-            }
-            $ed.UpdatedAt         = $nowStr
-            $ed.Customer          = $custName
-            $ed.Server            = $ctx.DominantSrv
-            $ed.CoordX            = $cx
-            $ed.CoordY            = $cy
-            $ed.RecipientPlayerId = $resolvedPid
-            $ed.TaxPct            = $plan.EffectiveTax
-            $ed.ReserveM          = $resvM
-            $ed.TargetFood        = [double]$plan.GrossMap["food"]
-            $ed.TargetWood        = [double]$plan.GrossMap["wood"]
-            $ed.TargetStone       = [double]$plan.GrossMap["stone"]
-            $ed.TargetGold        = [double]$plan.GrossMap["gold"]
-            $ed.NetFood           = [double]$plan.NetMap["food"]
-            $ed.NetWood           = [double]$plan.NetMap["wood"]
-            $ed.NetStone          = [double]$plan.NetMap["stone"]
-            $ed.NetGold           = [double]$plan.NetMap["gold"]
-            $ed.Boxes             = $pickedBoxes
-            $ed.PerBoxDetails     = & $ctx.BuildPerBoxDetailsFromPlan $pickedBoxes $plan $ed "INIT" $nowStr
-            & $ctx.RecomputeDeliveredTotalsFromPerBox $ed
-            $ed.Note              = $ctx.TbNote.Text.Trim()
-            for ($li = 0; $li -lt $script:RssOrdersList.Count; $li++) {
-                $candOrd = $script:RssOrdersList[$li]
-                if ($null -ne $candOrd -and [string]$candOrd.Id -eq [string]$ed.Id) {
-                    if (-not [object]::ReferenceEquals($candOrd, $ed)) {
-                        $script:RssOrdersList[$li] = $ed
-                    }
-                    break
-                }
-            }
-            $savedOrd             = $ed
-        } else {
-            $pbArr = & $ctx.BuildPerBoxDetailsFromPlan $pickedBoxes $plan $null "INIT" $nowStr
-            $savedOrd = @{
-                Id                = $ctx.OrderIdVal
-                CreatedAt         = $nowStr
-                StartedAt         = ""
-                UpdatedAt         = $nowStr
-                CompletedAt       = ""
-                CancelledAt       = ""
-                Customer          = $custName
-                Server            = $ctx.DominantSrv
-                CoordX            = $cx
-                CoordY            = $cy
-                RecipientPlayerId = $resolvedPid
-                TaxPct            = $plan.EffectiveTax
-                ReserveM          = $resvM
-                TargetFood        = [double]$plan.GrossMap["food"]
-                TargetWood        = [double]$plan.GrossMap["wood"]
-                TargetStone       = [double]$plan.GrossMap["stone"]
-                TargetGold        = [double]$plan.GrossMap["gold"]
-                NetFood           = [double]$plan.NetMap["food"]
-                NetWood           = [double]$plan.NetMap["wood"]
-                NetStone          = [double]$plan.NetMap["stone"]
-                NetGold           = [double]$plan.NetMap["gold"]
-                DeliveredFood     = 0.0
-                DeliveredWood     = 0.0
-                DeliveredStone    = 0.0
-                DeliveredGold     = 0.0
-                Boxes             = $pickedBoxes
-                PerBoxDetails     = $pbArr
-                Note              = $ctx.TbNote.Text.Trim()
-                Status            = "PENDING"
-            }
-            $script:RssOrdersList.Insert(0, $savedOrd)
-            $insertedNew = $true
-        }
-
-        if (Get-Command Start-RssOrderExecution -ErrorAction SilentlyContinue) {
-            $startedOk = Start-RssOrderExecution -Order $savedOrd -AutoConfirm
-            if (-not $startedOk) {
-                if ($insertedNew) {
-                    [void]$script:RssOrdersList.Remove($savedOrd)
-                    Save-RssOrdersToDisk
-                }
-                return $false
-            }
-        } else {
-            $savedOrd.Status = "ACTIVE"
-            if (-not $savedOrd.StartedAt) { $savedOrd.StartedAt = $nowStr }
-            Save-RssOrdersToDisk
-            if ($pickedBoxes.Count -gt 0) {
-                if (Get-Command Start-SelectedBoxesStaggered -ErrorAction SilentlyContinue) {
-                    Start-SelectedBoxesStaggered @($pickedBoxes)
-                } else {
-                    foreach ($bx in $pickedBoxes) { Launch-AccountBox $bx }
-                }
-            }
-        }
-
-        Refresh-AllBoxesGrid
-        if ($script:OrderHistoryRefreshCallback -is [scriptblock]) {
-            try { & $script:OrderHistoryRefreshCallback } catch {}
-        }
-        return $true
-    }
-
-    $script:OrdDlgCtx.CancelOrderCore = {
-        $ctx = $script:OrdDlgCtx
-        if (-not $ctx) { return $false }
-
-        $resvM = [Math]::Max(0.0, [Math]::Round([double]$ctx.NumReserve.Value, 2))
-        $netReq = @{
-            food  = [Math]::Max(0.0, [Math]::Round([double]$ctx.RssInputs["food"].Value,  2))
-            wood  = [Math]::Max(0.0, [Math]::Round([double]$ctx.RssInputs["wood"].Value,  2))
-            stone = [Math]::Max(0.0, [Math]::Round([double]$ctx.RssInputs["stone"].Value, 2))
-            gold  = [Math]::Max(0.0, [Math]::Round([double]$ctx.RssInputs["gold"].Value,  2))
-        }
-        $plan = Compute-RssOrderTransferPlan -BoxItems $ctx.SelectedBoxItems -NetReqMap $netReq -ReservePerBoxM $resvM
-        $cx = $ctx.TbCoordX.Text.Trim()
-        $cy = $ctx.TbCoordY.Text.Trim()
-        $custName = $ctx.TbCust.Text.Trim()
-        if (-not $custName) {
-            $custName = if ($cx -or $cy) { "Toa do ($cx,$cy)" } else { ("Don " + $ctx.OrderIdVal) }
-        }
-        $resolvedPid = & $ctx.ResolveRecipientPidSync $ctx.DominantSrv $cx $cy ([long]$ctx.ResolvedPlayerId)
-        $pickedBoxes = if ($plan.NetTot -gt 0.001 -and $plan.OptimalBoxes -and $plan.OptimalBoxes.Count -gt 0) {
-            @($plan.OptimalBoxes)
-        } else {
-            @($ctx.SelectedBoxNames)
-        }
-        $nowStr = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
-
-        if ($ctx.IsEdit) {
-            $ed = $ctx.EditOrder
-            $ed.Customer = $custName
-            $ed.Server   = $ctx.DominantSrv
-            $ed.CoordX   = $cx
-            $ed.CoordY   = $cy
-            if ($resolvedPid -gt 0 -and ([long]$ed.RecipientPlayerId -le 0)) {
-                $ed.RecipientPlayerId = $resolvedPid
-            }
-            $ed.Note     = $ctx.TbNote.Text.Trim()
-            if ($ed.Status -ne "ACTIVE") {
-                $ed.TaxPct        = $plan.EffectiveTax
-                $ed.ReserveM      = $resvM
-                $ed.TargetFood    = [double]$plan.GrossMap["food"]
-                $ed.TargetWood    = [double]$plan.GrossMap["wood"]
-                $ed.TargetStone   = [double]$plan.GrossMap["stone"]
-                $ed.TargetGold    = [double]$plan.GrossMap["gold"]
-                $ed.NetFood       = [double]$plan.NetMap["food"]
-                $ed.NetWood       = [double]$plan.NetMap["wood"]
-                $ed.NetStone      = [double]$plan.NetMap["stone"]
-                $ed.NetGold       = [double]$plan.NetMap["gold"]
-                $ed.Boxes         = $pickedBoxes
-                $ed.PerBoxDetails = & $ctx.BuildPerBoxDetailsFromPlan $pickedBoxes $plan $ed "CANCELLED" $nowStr
-                & $ctx.RecomputeDeliveredTotalsFromPerBox $ed
-            }
-            for ($li = 0; $li -lt $script:RssOrdersList.Count; $li++) {
-                $candOrd = $script:RssOrdersList[$li]
-                if ($null -ne $candOrd -and [string]$candOrd.Id -eq [string]$ed.Id) {
-                    if (-not [object]::ReferenceEquals($candOrd, $ed)) {
-                        $script:RssOrdersList[$li] = $ed
-                    }
-                    break
-                }
-            }
-            $ordToCancel = $ed
-        } else {
-            $pbArr = & $ctx.BuildPerBoxDetailsFromPlan $pickedBoxes $plan $null "CANCELLED" $nowStr
-            $ordToCancel = @{
-                Id                = $ctx.OrderIdVal
-                CreatedAt         = $nowStr
-                StartedAt         = ""
-                UpdatedAt         = $nowStr
-                CompletedAt       = ""
-                CancelledAt       = ""
-                Customer          = $custName
-                Server            = $ctx.DominantSrv
-                CoordX            = $cx
-                CoordY            = $cy
-                RecipientPlayerId = $resolvedPid
-                TaxPct            = $plan.EffectiveTax
-                ReserveM          = $resvM
-                TargetFood        = [double]$plan.GrossMap["food"]
-                TargetWood        = [double]$plan.GrossMap["wood"]
-                TargetStone       = [double]$plan.GrossMap["stone"]
-                TargetGold        = [double]$plan.GrossMap["gold"]
-                NetFood           = [double]$plan.NetMap["food"]
-                NetWood           = [double]$plan.NetMap["wood"]
-                NetStone          = [double]$plan.NetMap["stone"]
-                NetGold           = [double]$plan.NetMap["gold"]
-                DeliveredFood     = 0.0
-                DeliveredWood     = 0.0
-                DeliveredStone    = 0.0
-                DeliveredGold     = 0.0
-                Boxes             = $pickedBoxes
-                PerBoxDetails     = $pbArr
-                Note              = $ctx.TbNote.Text.Trim()
-                Status            = "PENDING"
-            }
-        }
-
-        if (Get-Command Cancel-RssOrderRecord -ErrorAction SilentlyContinue) {
-            [void](Cancel-RssOrderRecord $ordToCancel)
-        } else {
-            $ordToCancel.Status      = "CANCELLED"
-            $ordToCancel.CancelledAt = $nowStr
-            $ordToCancel.UpdatedAt   = $nowStr
-            if (-not ($script:RssOrdersList -contains $ordToCancel)) {
-                $script:RssOrdersList.Insert(0, $ordToCancel)
-            }
-            Save-RssOrdersToDisk
-            if (Get-Command Write-AppLog -ErrorAction SilentlyContinue) {
-                Write-AppLog "DON_HANG" ((U "\u0110\u00e3 h\u1ee7y \u0111\u01a1n [") + $ordToCancel.Id + "] - " + $ordToCancel.Customer)
-            }
-            if ($script:OrderHistoryRefreshCallback -is [scriptblock]) {
-                try { & $script:OrderHistoryRefreshCallback } catch {}
-            }
-        }
-        Refresh-AllBoxesGrid
-        return $true
-    }
-
+    })
     $btnSaveOpenOrder.Add_Click({
-        if ($script:OrdDlgCtx -and (& $script:OrdDlgCtx.SaveOpenOrderCore)) {
+        if ($script:OrdDlgCtx -and (& $script:OrdDlgCtx.SaveOrderCore $true)) {
             $dlg.DialogResult = [System.Windows.Forms.DialogResult]::OK
             $dlg.Close()
         }
     })
-    $btnExecuteOrder.Add_Click({
-        if ($script:OrdDlgCtx -and (& $script:OrdDlgCtx.ExecuteOrderCore)) {
-            $dlg.DialogResult = [System.Windows.Forms.DialogResult]::OK
-            $dlg.Close()
-        }
-    })
-    $btnCancelOrder.Add_Click({
-        if ($script:OrdDlgCtx) {
-            [void](& $script:OrdDlgCtx.CancelOrderCore)
-            $dlg.DialogResult = [System.Windows.Forms.DialogResult]::Cancel
-            $dlg.Close()
-        }
-    })
+    $btnCloseOrder.Add_Click({ $dlg.Close() })
 
     & $script:OrdDlgCtx.RefreshUi
 
@@ -2691,96 +1968,29 @@ function Show-CreateOrderDialog {
     }
 }
 
-function Get-RssOrderBoxStateLabel([string]$st) {
-    if (-not $st) { return (U "\u0110ang ch\u1edd") }
-    switch ($st.ToUpperInvariant()) {
-        "INIT"             { return (U "Kh\u1edfi t\u1ea1o") }
-        "PENDING"          { return (U "\u0110ang ch\u1edd") }
-        "DISPATCHING"      { return (U "\u0110ang chuy\u1ec3n") }
-        "DONE"             { return (U "Ho\u00e0n th\u00e0nh") }
-        "CANCELLED"        { return (U "\u0110\u00e3 h\u1ee7y") }
-        "REASSIGNED"       { return (U "Chuy\u1ec3n \u0111\u01a1n") }
-        "LOW_RSS"          { return (U "Ch\u1edd th\u00eam TN") }
-        "SHORTAGE"         { return (U "Thi\u1ebfu TN") }
-        "WAIT_MARCH_SLOT"  { return (U "Ch\u1edd l\u01b0\u1ee3t qu\u00e2n") }
-        "TARGET_NOT_FOUND" { return (U "\u0110ang t\u00ecm T\u0110") }
-        "NO_MARKET"        { return (U "Ch\u01b0a c\u00f3 Ch\u1ee3") }
-        "NO_ALLIANCE"      { return (U "Ch\u01b0a c\u00f3 LM") }
-        "DIFF_ALLIANCE"    { return (U "Kh\u00e1c Li\u00ean minh") }
-        "WRONG_ROLE"       { return (U "Sai nh\u00e2n v\u1eadt") }
-        "SELF_TARGET"      { return (U "Tr\u00f9ng t\u1ecda \u0111\u1ed9") }
-        "DISCONNECTED"     { return (U "M\u1ea5t k\u1ebft n\u1ed1i") }
-        default            { return $st }
-    }
-}
-
-function Export-RssOrdersToCsv([string]$FilePath) {
-    if (-not $FilePath -or [string]::IsNullOrWhiteSpace($FilePath)) { return $false }
-    $parentDir = Split-Path -Parent $FilePath
-    if ($parentDir -and (-not (Test-Path -LiteralPath $parentDir))) {
-        New-Item -ItemType Directory -Path $parentDir -Force | Out-Null
-    }
-    $lines = @("OrderId,CreatedAt,StartedAt,UpdatedAt,CompletedAt,CancelledAt,Customer,Server,CoordX,CoordY,RecipientPlayerId,TaxPct,ReservePerBoxM,TargetFoodM,TargetWoodM,TargetStoneM,TargetGoldM,NetFoodM,NetWoodM,NetStoneM,NetGoldM,DeliveredFoodM,DeliveredWoodM,DeliveredStoneM,DeliveredGoldM,Boxes,PerBoxBreakdown,Status,Note")
-    $esc = { param($v) '"' + (([string]$v) -replace '"', '""') + '"' }
-    foreach ($o in @($script:RssOrdersList)) {
-        if ($null -eq $o) { continue }
-        $pbParts = @()
-        if ($null -ne $o.PerBoxDetails) {
-            foreach ($pb in @($o.PerBoxDetails)) {
-                if ($null -eq $pb) { continue }
-                $pbParts += ("{0}[{1}]:L={2}/{3}|G={4}/{5}|D={6}/{7}|V={8}/{9}" -f `
-                    $pb.Box, $pb.State, `
-                    [Math]::Round([double]$pb.DeliveredFood, 2),  [Math]::Round([double]$pb.PlanFood, 2), `
-                    [Math]::Round([double]$pb.DeliveredWood, 2),  [Math]::Round([double]$pb.PlanWood, 2), `
-                    [Math]::Round([double]$pb.DeliveredStone, 2), [Math]::Round([double]$pb.PlanStone, 2), `
-                    [Math]::Round([double]$pb.DeliveredGold, 2),  [Math]::Round([double]$pb.PlanGold, 2))
-            }
-        }
-        $boxesJoined = if ($null -ne $o.Boxes) { (@($o.Boxes) -join ";") } else { "" }
-        $recPidVal   = if ($null -ne $o.RecipientPlayerId) { [long]$o.RecipientPlayerId } else { 0L }
-        $lines += @(
-            (& $esc $o.Id), (& $esc $o.CreatedAt), (& $esc $o.StartedAt), (& $esc $o.UpdatedAt),
-            (& $esc $o.CompletedAt), (& $esc $o.CancelledAt), (& $esc $o.Customer),
-            (& $esc $o.Server), (& $esc $o.CoordX), (& $esc $o.CoordY), $recPidVal,
-            $o.TaxPct, $o.ReserveM,
-            $o.TargetFood, $o.TargetWood, $o.TargetStone, $o.TargetGold,
-            $o.NetFood, $o.NetWood, $o.NetStone, $o.NetGold,
-            $o.DeliveredFood, $o.DeliveredWood, $o.DeliveredStone, $o.DeliveredGold,
-            (& $esc $boxesJoined), (& $esc ($pbParts -join "; ")),
-            (& $esc (Get-RssOrderStatusLabel $o.Status)), (& $esc $o.Note)
-        ) -join ","
-    }
-    [System.IO.File]::WriteAllLines($FilePath, $lines, (New-Object System.Text.UTF8Encoding($true)))
-    if (Get-Command Write-AppLog -ErrorAction SilentlyContinue) {
-        Write-AppLog "DON_HANG" ((U "\u0110\u00e3 xu\u1ea5t ") + $script:RssOrdersList.Count + (U " \u0111\u01a1n ra file CSV."))
-    }
-    return $true
-}
-
 function Show-OrderHistoryDialog {
     Load-OrderPrefsFromDisk
     Load-RssOrdersFromDisk
 
     $dlg = New-Object System.Windows.Forms.Form
-    Initialize-ModernDialog $dlg (U "L\u1ecbch S\u1eed \u0110\u01a1n Giao T\u00e0i Nguy\u00ean (RSS)") 1180 720
+    Initialize-ModernDialog $dlg (U "L\u1ecbch S\u1eed \u0110\u01a1n Giao T\u00e0i Nguy\u00ean (RSS)") 1120 640
     $dlg.FormBorderStyle = "Sizable"
     $dlg.MaximizeBox = $true
-    $dlg.MinimumSize = New-Object System.Drawing.Size(1040, 640)
+    $dlg.MinimumSize = New-Object System.Drawing.Size(980, 560)
 
-    $banner = New-FeatureBanner $dlg 16 10 1148 "" (U "L\u1ecbch S\u1eed \u0110\u01a1n Giao T\u00e0i Nguy\u00ean (RSS)") (U "Theo d\u00f5i tr\u1ea1ng th\u00e1i, t\u00e0i nguy\u00ean \u0111\u1eb7t vs \u0111\u00e3 chuy\u1ec3n th\u1ef1c t\u1ebf theo t\u1eebng lo\u1ea1i, chi ti\u1ebft t\u1eebng Box v\u00e0 c\u00e1c m\u1ed1c th\u1eddi gian.") "gift" $script:UiPrimaryBlue $null
+    $banner = New-FeatureBanner $dlg 16 10 1088 "" (U "L\u1ecbch S\u1eed \u0110\u01a1n Giao T\u00e0i Nguy\u00ean (RSS)") (U "Theo d\u00f5i tr\u1ea1ng th\u00e1i, t\u00e0i nguy\u00ean xu\u1ea5t \u0111\u00e3 b\u00f9 thu\u1ebf, kh\u00e1ch nh\u1eadn v\u00e0 ti\u1ebfn \u0111\u1ed9 giao h\u00e0ng.") "gift" $script:UiPrimaryBlue $null
     $banner.Anchor = "Top, Left, Right"
 
     $cmbStatusFilter = New-UiSelectBox $dlg 16 66 150 26 @(
         (U "T\u1ea5t c\u1ea3 tr\u1ea1ng th\u00e1i"),
         (U "\u0110ang giao"),
-        (U "\u0110ang ch\u1edd"),
         (U "Ho\u00e0n th\u00e0nh"),
         (U "\u0110\u00e3 h\u1ee7y")
     ) 0
 
     $tbSearch = New-Object System.Windows.Forms.TextBox
     $tbSearch.Location = New-Object System.Drawing.Point(174, 67)
-    $tbSearch.Size = New-Object System.Drawing.Size(220, 24)
+    $tbSearch.Size = New-Object System.Drawing.Size(240, 24)
     $tbSearch.BackColor = $script:UiSurface
     $tbSearch.ForeColor = $script:UiTextPrimary
     $tbSearch.BorderStyle = "FixedSingle"
@@ -2791,8 +2001,8 @@ function Show-OrderHistoryDialog {
     $lblSearchHint.Text = U "T\u00ecm m\u00e3 \u0111\u01a1n / kh\u00e1ch / KD"
     $lblSearchHint.ForeColor = $script:UiTextMuted
     $lblSearchHint.Font = New-Object System.Drawing.Font("Segoe UI", 7.75)
-    $lblSearchHint.Location = New-Object System.Drawing.Point(400, 71)
-    $lblSearchHint.Size = New-Object System.Drawing.Size(146, 16)
+    $lblSearchHint.Location = New-Object System.Drawing.Point(420, 71)
+    $lblSearchHint.Size = New-Object System.Drawing.Size(150, 16)
     $dlg.Controls.Add($lblSearchHint)
 
     $lblKpi = New-Object System.Windows.Forms.Label
@@ -2800,171 +2010,68 @@ function Show-OrderHistoryDialog {
     $lblKpi.TextAlign = "MiddleRight"
     $lblKpi.ForeColor = [System.Drawing.Color]::FromArgb(147, 197, 253)
     $lblKpi.Font = New-Object System.Drawing.Font("Segoe UI", 8.5, [System.Drawing.FontStyle]::Bold)
-    $lblKpi.Location = New-Object System.Drawing.Point(552, 69)
-    $lblKpi.Size = New-Object System.Drawing.Size(612, 20)
+    $lblKpi.Location = New-Object System.Drawing.Point(574, 69)
+    $lblKpi.Size = New-Object System.Drawing.Size(530, 20)
     $lblKpi.Anchor = "Top, Left, Right"
     $dlg.Controls.Add($lblKpi)
 
     $dgvOrd = New-StyledGrid $false
     $dgvOrd.Location = New-Object System.Drawing.Point(16, 100)
-    $dgvOrd.Size = New-Object System.Drawing.Size(1148, 244)
+    $dgvOrd.Size = New-Object System.Drawing.Size(1088, 386)
     $dgvOrd.Anchor = "Top, Bottom, Left, Right"
-    [void]$dgvOrd.Columns.Add("OrdId",     (U "M\u00e3 \u0110\u01a1n"))
-    [void]$dgvOrd.Columns.Add("Times",     (U "T\u1ea1o / C\u1eadp nh\u1eadt"))
-    [void]$dgvOrd.Columns.Add("Customer",  (U "Kh\u00e1ch h\u00e0ng"))
-    [void]$dgvOrd.Columns.Add("Loc",       (U "T\u1ecda \u0111\u1ed9"))
-    [void]$dgvOrd.Columns.Add("Ordered",   (U "\u0110\u1eb7t (L/G/\u0110/V)"))
-    [void]$dgvOrd.Columns.Add("Delivered", (U "\u0110\u00e3 chuy\u1ec3n (L/G/\u0110/V)"))
-    [void]$dgvOrd.Columns.Add("Prog",      (U "Ti\u1ebfn \u0111\u1ed9 %"))
-    [void]$dgvOrd.Columns.Add("Status",    (U "Tr\u1ea1ng th\u00e1i"))
-    [void]$dgvOrd.Columns.Add("Boxes",     "Box")
+    [void]$dgvOrd.Columns.Add("OrdId",    (U "M\u00e3 \u0111\u01a1n"))
+    [void]$dgvOrd.Columns.Add("Created",  (U "Th\u1eddi gian"))
+    [void]$dgvOrd.Columns.Add("Customer", (U "Kh\u00e1ch h\u00e0ng"))
+    [void]$dgvOrd.Columns.Add("Loc",      (U "KD & T\u1ecda \u0111\u1ed9"))
+    [void]$dgvOrd.Columns.Add("Rss",      (U "Xu\u1ea5t \u0111\u00e3 b\u00f9 thu\u1ebf (L/G/\u0110/V)"))
+    [void]$dgvOrd.Columns.Add("AfterTax", (U "Kh\u00e1ch nh\u1eadn"))
+    [void]$dgvOrd.Columns.Add("Boxes",    (U "Box g\u00f3p"))
+    [void]$dgvOrd.Columns.Add("Prog",     (U "Ti\u1ebfn \u0111\u1ed9"))
+    [void]$dgvOrd.Columns.Add("Status",   (U "Tr\u1ea1ng th\u00e1i"))
 
-    $dgvOrd.Columns["OrdId"].Width     = 114
-    $dgvOrd.Columns["Times"].Width     = 124
-    $dgvOrd.Columns["Customer"].Width  = 128
-    $dgvOrd.Columns["Loc"].Width       = 104
-    $dgvOrd.Columns["Ordered"].Width   = 150
-    $dgvOrd.Columns["Delivered"].AutoSizeMode = [System.Windows.Forms.DataGridViewAutoSizeColumnMode]::Fill
-    $dgvOrd.Columns["Prog"].Width      = 68
-    $dgvOrd.Columns["Status"].Width    = 84
-    $dgvOrd.Columns["Boxes"].Width     = 100
-    $dgvOrd.Columns["Prog"].DefaultCellStyle.Alignment   = "MiddleCenter"
-    $dgvOrd.Columns["Status"].DefaultCellStyle.Alignment = "MiddleCenter"
+    $dgvOrd.Columns["OrdId"].Width    = 122
+    $dgvOrd.Columns["Created"].Width  = 126
+    $dgvOrd.Columns["Customer"].Width = 136
+    $dgvOrd.Columns["Loc"].Width      = 114
+    $dgvOrd.Columns["Rss"].AutoSizeMode = [System.Windows.Forms.DataGridViewAutoSizeColumnMode]::Fill
+    $dgvOrd.Columns["AfterTax"].Width = 148
+    $dgvOrd.Columns["Boxes"].Width    = 114
+    $dgvOrd.Columns["Prog"].Width     = 64
+    $dgvOrd.Columns["Status"].Width   = 92
+    $dgvOrd.Columns["AfterTax"].DefaultCellStyle.Alignment = "MiddleCenter"
+    $dgvOrd.Columns["Prog"].DefaultCellStyle.Alignment     = "MiddleCenter"
+    $dgvOrd.Columns["Status"].DefaultCellStyle.Alignment   = "MiddleCenter"
     $dlg.Controls.Add($dgvOrd)
 
-    $pnlDet = New-Object System.Windows.Forms.Panel
-    $pnlDet.Location = New-Object System.Drawing.Point(16, 352)
-    $pnlDet.Size = New-Object System.Drawing.Size(1148, 248)
-    $pnlDet.Anchor = "Bottom, Left, Right"
-    $pnlDet.BackColor = $script:UiSurface
-    $pnlDet.BorderStyle = "FixedSingle"
-    $dlg.Controls.Add($pnlDet)
-
-    $lblDetHeader = New-Object System.Windows.Forms.Label
-    $lblDetHeader.Text = U "Ch\u1ecdn m\u1ed9t \u0111\u01a1n trong b\u1ea3ng \u0111\u1ec3 xem chi ti\u1ebft kh\u00e1ch h\u00e0ng, th\u1eddi gian v\u00e0 ti\u1ebfn \u0111\u1ed9 t\u1eebng Box."
-    $lblDetHeader.UseMnemonic = $false
-    $lblDetHeader.ForeColor = $script:UiTextPrimary
-    $lblDetHeader.Font = New-Object System.Drawing.Font("Segoe UI", 8.5, [System.Drawing.FontStyle]::Bold)
-    $lblDetHeader.Location = New-Object System.Drawing.Point(10, 6)
-    $lblDetHeader.Size = New-Object System.Drawing.Size(1126, 18)
-    $lblDetHeader.Anchor = "Top, Left, Right"
-    $pnlDet.Controls.Add($lblDetHeader)
-
-    $lblDetTimes = New-Object System.Windows.Forms.Label
-    $lblDetTimes.Text = (U "T\u1ea1o l\u00fac: --  \u2022  B\u1eaft \u0111\u1ea7u: --  \u2022  C\u1eadp nh\u1eadt: --  \u2022  Ho\u00e0n th\u00e0nh / H\u1ee7y l\u00fac: --")
-    $lblDetTimes.UseMnemonic = $false
-    $lblDetTimes.ForeColor = $script:UiTextMuted
-    $lblDetTimes.Font = New-Object System.Drawing.Font("Segoe UI", 7.85)
-    $lblDetTimes.Location = New-Object System.Drawing.Point(10, 26)
-    $lblDetTimes.Size = New-Object System.Drawing.Size(1126, 17)
-    $lblDetTimes.Anchor = "Top, Left, Right"
-    $pnlDet.Controls.Add($lblDetTimes)
-
-    $pnlResSummary = New-Object System.Windows.Forms.Panel
-    $pnlResSummary.Location = New-Object System.Drawing.Point(10, 46)
-    $pnlResSummary.Size = New-Object System.Drawing.Size(1126, 28)
-    $pnlResSummary.Anchor = "Top, Left, Right"
-    $pnlResSummary.BackColor = $script:UiSurface
-    $pnlDet.Controls.Add($pnlResSummary)
-
-    $detResDefs = @(
-        @{ Kind = "food";  Label = (U "L\u00faa");  Col = [System.Drawing.Color]::FromArgb(250, 204, 21) },
-        @{ Kind = "wood";  Label = (U "G\u1ed7");   Col = [System.Drawing.Color]::FromArgb(251, 146, 60) },
-        @{ Kind = "stone"; Label = (U "\u0110\u00e1"); Col = [System.Drawing.Color]::FromArgb(203, 213, 225) },
-        @{ Kind = "gold";  Label = (U "V\u00e0ng"); Col = [System.Drawing.Color]::FromArgb(253, 224, 71) }
-    )
-    $detResCards = @()
-    $detResLbls  = @{}
-    foreach ($rd in $detResDefs) {
-        $rc = New-Object System.Windows.Forms.Panel
-        $rc.BackColor = [System.Drawing.Color]::FromArgb(16, 20, 30)
-        $rc.BorderStyle = "FixedSingle"
-        $rc.Size = New-Object System.Drawing.Size(274, 26)
-        $pnlResSummary.Controls.Add($rc)
-        $detResCards += $rc
-
-        $rlName = New-Object System.Windows.Forms.Label
-        $rlName.Text = $rd.Label + ":"
-        $rlName.UseMnemonic = $false
-        $rlName.ForeColor = $rd.Col
-        $rlName.Font = New-Object System.Drawing.Font("Segoe UI", 8.15, [System.Drawing.FontStyle]::Bold)
-        $rlName.Location = New-Object System.Drawing.Point(6, 4)
-        $rlName.Size = New-Object System.Drawing.Size(44, 17)
-        $rc.Controls.Add($rlName)
-
-        $rlVal = New-Object System.Windows.Forms.Label
-        $rlVal.Text = (U "\u0110\u1eb7t: 0 | \u0110\u00e3 chuy\u1ec3n: 0")
-        $rlVal.UseMnemonic = $false
-        $rlVal.ForeColor = $script:UiTextPrimary
-        $rlVal.Font = New-Object System.Drawing.Font("Segoe UI", 8.0)
-        $rlVal.Location = New-Object System.Drawing.Point(52, 4)
-        $rlVal.Size = New-Object System.Drawing.Size(216, 17)
-        $rlVal.Anchor = "Top, Left, Right"
-        $rc.Controls.Add($rlVal)
-        $detResLbls[$rd.Kind] = $rlVal
-    }
-    $layoutDetResCards = {
-        $tw = [Math]::Max(640, $pnlResSummary.ClientSize.Width)
-        $gap = 6
-        $cw = [int][Math]::Floor(($tw - ($gap * 3)) / 4.0)
-        for ($ri = 0; $ri -lt $detResCards.Count; $ri++) {
-            $rx = $ri * ($cw + $gap)
-            $aw = if ($ri -eq 3) { $tw - $rx } else { $cw }
-            $detResCards[$ri].Location = New-Object System.Drawing.Point($rx, 0)
-            $detResCards[$ri].Size     = New-Object System.Drawing.Size($aw, 26)
-        }
-    }
-    $pnlResSummary.Add_Resize($layoutDetResCards)
-    & $layoutDetResCards
-
-    $dgvBoxDetails = New-StyledGrid $false
-    $dgvBoxDetails.Location = New-Object System.Drawing.Point(10, 78)
-    $dgvBoxDetails.Size = New-Object System.Drawing.Size(1126, 162)
-    $dgvBoxDetails.Anchor = "Top, Bottom, Left, Right"
-    $dgvBoxDetails.ColumnHeadersHeight = 23
-    $dgvBoxDetails.RowTemplate.Height = 22
-    [void]$dgvBoxDetails.Columns.Add("Box",     "Box")
-    [void]$dgvBoxDetails.Columns.Add("State",   (U "Tr\u1ea1ng th\u00e1i"))
-    [void]$dgvBoxDetails.Columns.Add("Food",    (U "L\u00faa (\u0110\u00e3/KH)"))
-    [void]$dgvBoxDetails.Columns.Add("Wood",    (U "G\u1ed7 (\u0110\u00e3/KH)"))
-    [void]$dgvBoxDetails.Columns.Add("Stone",   (U "\u0110\u00e1 (\u0110\u00e3/KH)"))
-    [void]$dgvBoxDetails.Columns.Add("Gold",    (U "V\u00e0ng (\u0110\u00e3/KH)"))
-    [void]$dgvBoxDetails.Columns.Add("Updated", (U "C\u1eadp nh\u1eadt"))
-
-    $dgvBoxDetails.Columns["Box"].Width     = 90
-    $dgvBoxDetails.Columns["State"].Width   = 128
-    $dgvBoxDetails.Columns["Food"].AutoSizeMode  = [System.Windows.Forms.DataGridViewAutoSizeColumnMode]::Fill
-    $dgvBoxDetails.Columns["Wood"].AutoSizeMode  = [System.Windows.Forms.DataGridViewAutoSizeColumnMode]::Fill
-    $dgvBoxDetails.Columns["Stone"].AutoSizeMode = [System.Windows.Forms.DataGridViewAutoSizeColumnMode]::Fill
-    $dgvBoxDetails.Columns["Gold"].AutoSizeMode  = [System.Windows.Forms.DataGridViewAutoSizeColumnMode]::Fill
-    $dgvBoxDetails.Columns["Updated"].Width = 136
-    foreach ($cn in @("Food", "Wood", "Stone", "Gold")) {
-        $dgvBoxDetails.Columns[$cn].DefaultCellStyle.Alignment = "MiddleRight"
-        $dgvBoxDetails.Columns[$cn].HeaderCell.Style.Alignment = "MiddleRight"
-    }
-    $pnlDet.Controls.Add($dgvBoxDetails)
-
     $pnlEditProg = New-Object System.Windows.Forms.Panel
-    $pnlEditProg.Location = New-Object System.Drawing.Point(16, 608)
-    $pnlEditProg.Size = New-Object System.Drawing.Size(1148, 58)
+    $pnlEditProg.Location = New-Object System.Drawing.Point(16, 494)
+    $pnlEditProg.Size = New-Object System.Drawing.Size(1088, 84)
     $pnlEditProg.Anchor = "Bottom, Left, Right"
     $pnlEditProg.BackColor = $script:UiSurface
     $pnlEditProg.BorderStyle = "FixedSingle"
     $dlg.Controls.Add($pnlEditProg)
 
+    $lblSelInfo = New-Object System.Windows.Forms.Label
+    $lblSelInfo.Text = U "Ch\u1ecdn m\u1ed9t \u0111\u01a1n trong b\u1ea3ng \u0111\u1ec3 c\u1eadp nh\u1eadt ti\u1ebfn \u0111\u1ed9 \u0111\u00e3 giao ho\u1eb7c \u0111\u1ed5i tr\u1ea1ng th\u00e1i."
+    $lblSelInfo.ForeColor = $script:UiTextPrimary
+    $lblSelInfo.Font = New-Object System.Drawing.Font("Segoe UI", 8.25, [System.Drawing.FontStyle]::Bold)
+    $lblSelInfo.Location = New-Object System.Drawing.Point(10, 7)
+    $lblSelInfo.Size = New-Object System.Drawing.Size(1064, 18)
+    $lblSelInfo.Anchor = "Top, Left, Right"
+    $pnlEditProg.Controls.Add($lblSelInfo)
+
     function Add-DelivField($parent, [string]$lbl, [int]$x) {
         $l = New-Object System.Windows.Forms.Label
         $l.Text = $lbl
-        $l.UseMnemonic = $false
         $l.ForeColor = $script:UiTextMuted
-        $l.Font = New-Object System.Drawing.Font("Segoe UI", 7.65)
-        $l.Location = New-Object System.Drawing.Point($x, 6)
-        $l.Size = New-Object System.Drawing.Size(84, 14)
+        $l.Font = New-Object System.Drawing.Font("Segoe UI", 7.75)
+        $l.Location = New-Object System.Drawing.Point($x, 30)
+        $l.Size = New-Object System.Drawing.Size(110, 14)
         $parent.Controls.Add($l)
 
         $t = New-Object System.Windows.Forms.TextBox
-        $t.Location = New-Object System.Drawing.Point($x, 23)
-        $t.Size = New-Object System.Drawing.Size(84, 24)
+        $t.Location = New-Object System.Drawing.Point($x, 47)
+        $t.Size = New-Object System.Drawing.Size(108, 24)
         $t.BackColor = [System.Drawing.Color]::FromArgb(15, 18, 26)
         $t.ForeColor = $script:UiTextPrimary
         $t.BorderStyle = "FixedSingle"
@@ -2974,23 +2081,23 @@ function Show-OrderHistoryDialog {
         return $t
     }
 
-    $tbDelF = Add-DelivField $pnlEditProg (U "\u0110\u00e3 chuy\u1ec3n L\u00faa")  10
-    $tbDelW = Add-DelivField $pnlEditProg (U "\u0110\u00e3 chuy\u1ec3n G\u1ed7")   100
-    $tbDelS = Add-DelivField $pnlEditProg (U "\u0110\u00e3 chuy\u1ec3n \u0110\u00e1") 190
-    $tbDelG = Add-DelivField $pnlEditProg (U "\u0110\u00e3 chuy\u1ec3n V\u00e0ng") 280
+    $tbDelF = Add-DelivField $pnlEditProg (U "\u0110\u00e3 giao L\u00faa (M)")   10
+    $tbDelW = Add-DelivField $pnlEditProg (U "\u0110\u00e3 giao G\u1ed7 (M)")    126
+    $tbDelS = Add-DelivField $pnlEditProg (U "\u0110\u00e3 giao \u0110\u00e1 (M)") 242
+    $tbDelG = Add-DelivField $pnlEditProg (U "\u0110\u00e3 giao V\u00e0ng (M)")  358
 
-    $btnSaveProg  = New-MinimalButton (U "C\u1eadp nh\u1eadt")        376 17 92  28 $false
-    $btnExecHist  = New-MinimalButton (U "Th\u1ef1c Hi\u1ec7n")       474 17 104 28 $true
-    $btnMarkDone  = New-MinimalButton (U "Ho\u00e0n Th\u00e0nh")      584 17 104 28 $false
-    $btnMarkCanc  = New-MinimalButton (U "H\u1ee7y \u0110\u01a1n")    694 17 92  28 $false
-    $btnOpenBoxes = New-MinimalButton (U "M\u1edf Box \u0111\u01a1n") 792 17 108 28 $false
-    $pnlEditProg.Controls.AddRange(@($btnSaveProg, $btnExecHist, $btnMarkDone, $btnMarkCanc, $btnOpenBoxes))
+    $btnSaveProg  = New-MinimalButton (U "C\u1eadp nh\u1eadt ti\u1ebfn \u0111\u1ed9") 480 45 130 27 $true
+    $btnMarkDone  = New-MinimalButton (U "Ho\u00e0n th\u00e0nh")                     618 45 96  27 $false
+    $btnMarkAct   = New-MinimalButton (U "\u0110ang giao")                           720 45 86  27 $false
+    $btnMarkCanc  = New-MinimalButton (U "H\u1ee7y \u0111\u01a1n")                   812 45 80  27 $false
+    $btnOpenBoxes = New-MinimalButton (U "M\u1edf Box \u0111\u01a1n")                898 45 138 27 $false
+    $pnlEditProg.Controls.AddRange(@($btnSaveProg, $btnMarkDone, $btnMarkAct, $btnMarkCanc, $btnOpenBoxes))
 
-    $btnNewOrd = New-MinimalButton (U "+ T\u1ea1o \u0110\u01a1n m\u1edbi") 16   674 134 32 $true
-    $btnEditOrd = New-MinimalButton (U "S\u1eeda \u0110\u01a1n")           158  674 92  32 $false
-    $btnDelOrd  = New-MinimalButton (U "X\u00f3a \u0110\u01a1n")           258  674 92  32 $false
-    $btnExpCsv  = New-MinimalButton (U "Xu\u1ea5t CSV")                    358  674 96  32 $false
-    $btnCloseH  = New-MinimalButton (U "\u0110\u00f3ng")                   1076 674 88  32 $false
+    $btnNewOrd = New-MinimalButton (U "+ T\u1ea1o \u0110\u01a1n m\u1edbi") 16   592 134 32 $true
+    $btnEditOrd = New-MinimalButton (U "S\u1eeda \u0111\u01a1n")           158  592 92  32 $false
+    $btnDelOrd  = New-MinimalButton (U "X\u00f3a \u0111\u01a1n")           258  592 88  32 $false
+    $btnExpCsv  = New-MinimalButton (U "Xu\u1ea5t CSV")                    354  592 96  32 $false
+    $btnCloseH  = New-MinimalButton (U "\u0110\u00f3ng")                   1016 592 88  32 $false
     foreach ($b in @($btnNewOrd, $btnEditOrd, $btnDelOrd, $btnExpCsv)) { $b.Anchor = "Bottom, Left" }
     $btnCloseH.Anchor = "Bottom, Right"
     $dlg.Controls.AddRange(@($btnNewOrd, $btnEditOrd, $btnDelOrd, $btnExpCsv, $btnCloseH))
@@ -3002,111 +2109,36 @@ function Show-OrderHistoryDialog {
 
     $syncSelectedEditor = {
         $ord = & $getSelectedOrder
-        $dgvBoxDetails.SuspendLayout()
-        try {
-            $dgvBoxDetails.Rows.Clear()
-            if ($null -eq $ord) {
-                $lblDetHeader.Text = U "Ch\u01b0a ch\u1ecdn \u0111\u01a1n n\u00e0o."
-                $lblDetTimes.Text  = (U "T\u1ea1o l\u00fac: --  \u2022  B\u1eaft \u0111\u1ea7u: --  \u2022  C\u1eadp nh\u1eadt: --  \u2022  Ho\u00e0n th\u00e0nh / H\u1ee7y l\u00fac: --")
-                foreach ($rk in @("food", "wood", "stone", "gold")) {
-                    $detResLbls[$rk].Text = (U "\u0110\u1eb7t: 0 | \u0110\u00e3 chuy\u1ec3n: 0")
-                    $detResLbls[$rk].ForeColor = $script:UiTextMuted
-                }
-                $tbDelF.Text = "0"; $tbDelW.Text = "0"; $tbDelS.Text = "0"; $tbDelG.Text = "0"
-                return
-            }
-
-            $srvDisp  = if ($ord.Server) { "#" + $ord.Server } else { "--" }
-            $coordTxt = if ($ord.CoordX -or $ord.CoordY) { " (" + $ord.CoordX + ", " + $ord.CoordY + ")" } else { "" }
-            $pidTxt   = if ([long]$ord.RecipientPlayerId -gt 0) { " | PlayerId: " + $ord.RecipientPlayerId } else { "" }
-            $resvInfo = if ($null -ne $ord.ReserveM) { (U " | Gi\u1eef l\u1ea1i: ") + (Format-RssMillionShort ([double]$ord.ReserveM)) + "/Box" } else { "" }
-            $noteTxt  = if ($ord.Note) { " | " + $ord.Note } else { "" }
-            $lblDetHeader.Text = "[" + $ord.Id + "] " + $ord.Customer + " | KD " + $srvDisp + $coordTxt + $pidTxt + (U " | Thu\u1ebf ") + $ord.TaxPct + "%" + $resvInfo + $noteTxt
-
-            $tCreated = if ($ord.CreatedAt) { [string]$ord.CreatedAt } else { "--" }
-            $tStarted = if ($ord.StartedAt) { [string]$ord.StartedAt } else { "--" }
-            $tUpdated = if ($ord.UpdatedAt) { [string]$ord.UpdatedAt } else { "--" }
-            $endLabel = if ($ord.Status -eq "CANCELLED") { (U "H\u1ee7y l\u00fac") } elseif ($ord.Status -eq "DONE") { (U "Ho\u00e0n th\u00e0nh l\u00fac") } else { (U "Ho\u00e0n th\u00e0nh / H\u1ee7y l\u00fac") }
-            $tEndVal  = if ($ord.CancelledAt) { [string]$ord.CancelledAt } elseif ($ord.CompletedAt) { [string]$ord.CompletedAt } else { "--" }
-            $lblDetTimes.Text = (U "T\u1ea1o l\u00fac: ") + $tCreated + (U "  \u2022  B\u1eaft \u0111\u1ea7u: ") + $tStarted + (U "  \u2022  C\u1eadp nh\u1eadt: ") + $tUpdated + "  \u2022  " + $endLabel + ": " + $tEndVal
-
-            $colGreen = [System.Drawing.Color]::FromArgb(74, 222, 128)
-            $colBlue  = [System.Drawing.Color]::FromArgb(147, 197, 253)
-            $resPairs = @(
-                @{ Key = "food";  Tgt = [double]$ord.TargetFood;  Del = [double]$ord.DeliveredFood },
-                @{ Key = "wood";  Tgt = [double]$ord.TargetWood;  Del = [double]$ord.DeliveredWood },
-                @{ Key = "stone"; Tgt = [double]$ord.TargetStone; Del = [double]$ord.DeliveredStone },
-                @{ Key = "gold";  Tgt = [double]$ord.TargetGold;  Del = [double]$ord.DeliveredGold }
-            )
-            foreach ($rp in $resPairs) {
-                $detResLbls[$rp.Key].Text = (U "\u0110\u1eb7t: ") + (Format-RssMillionShort $rp.Tgt) + (U " | \u0110\u00e3 chuy\u1ec3n: ") + (Format-RssMillionShort $rp.Del)
-                if ($rp.Tgt -gt 0.001 -and $rp.Del -ge ($rp.Tgt - 0.01)) {
-                    $detResLbls[$rp.Key].ForeColor = $colGreen
-                } elseif ($rp.Del -gt 0.001) {
-                    $detResLbls[$rp.Key].ForeColor = $colBlue
-                } else {
-                    $detResLbls[$rp.Key].ForeColor = $script:UiTextMuted
-                }
-            }
-
-            $pbList = if ($null -ne $ord.PerBoxDetails -and @($ord.PerBoxDetails).Count -gt 0) {
-                @($ord.PerBoxDetails)
-            } else {
-                $synth = @()
-                foreach ($bn in @($ord.Boxes)) {
-                    if ($bn) {
-                        $synth += (New-OrderPerBoxDetailSkeleton -BoxName $bn -Server ([string]$ord.Server) -TaxPct ([double]$ord.TaxPct) -State ([string]$ord.Status) -UpdatedAt ([string]$ord.UpdatedAt))
-                    }
-                }
-                $synth
-            }
-            foreach ($pb in $pbList) {
-                if ($null -eq $pb) { continue }
-                $stTxt = Get-RssOrderBoxStateLabel ([string]$pb.State)
-                if ($pb.LastError) { $stTxt += (" (" + $pb.LastError + ")") }
-                $fCell = (Format-RssMillionShort ([double]$pb.DeliveredFood))  + " / " + (Format-RssMillionShort ([double]$pb.PlanFood))
-                $wCell = (Format-RssMillionShort ([double]$pb.DeliveredWood))  + " / " + (Format-RssMillionShort ([double]$pb.PlanWood))
-                $sCell = (Format-RssMillionShort ([double]$pb.DeliveredStone)) + " / " + (Format-RssMillionShort ([double]$pb.PlanStone))
-                $gCell = (Format-RssMillionShort ([double]$pb.DeliveredGold))  + " / " + (Format-RssMillionShort ([double]$pb.PlanGold))
-                $updCell = if ($pb.UpdatedAt) { [string]$pb.UpdatedAt } else { "--" }
-                $bRowIdx = $dgvBoxDetails.Rows.Add([string]$pb.Box, $stTxt, $fCell, $wCell, $sCell, $gCell, $updCell)
-                if ($pb.State -eq "DONE") {
-                    $dgvBoxDetails.Rows[$bRowIdx].Cells["State"].Style.ForeColor = $colGreen
-                } elseif ($pb.State -eq "CANCELLED" -or $pb.State -eq "REASSIGNED" -or $pb.State -eq "DISCONNECTED") {
-                    $dgvBoxDetails.Rows[$bRowIdx].Cells["State"].Style.ForeColor = [System.Drawing.Color]::FromArgb(248, 113, 113)
-                } else {
-                    $dgvBoxDetails.Rows[$bRowIdx].Cells["State"].Style.ForeColor = $colBlue
-                }
-            }
-
-            $tbDelF.Text = [string][Math]::Round([double]$ord.DeliveredFood, 2)
-            $tbDelW.Text = [string][Math]::Round([double]$ord.DeliveredWood, 2)
-            $tbDelS.Text = [string][Math]::Round([double]$ord.DeliveredStone, 2)
-            $tbDelG.Text = [string][Math]::Round([double]$ord.DeliveredGold, 2)
-        } finally {
-            $dgvBoxDetails.ResumeLayout()
+        if ($null -eq $ord) {
+            $lblSelInfo.Text = U "Ch\u01b0a ch\u1ecdn \u0111\u01a1n n\u00e0o."
+            $tbDelF.Text = "0"; $tbDelW.Text = "0"; $tbDelS.Text = "0"; $tbDelG.Text = "0"
+            return
         }
+        $noteTxt = if ($ord.Note) { " | " + $ord.Note } else { "" }
+        $doneAt  = if ($ord.CompletedAt) { (U " | Xong l\u00fac: ") + $ord.CompletedAt } else { "" }
+        $srvDisp = if ($ord.Server) { "#" + $ord.Server } else { "--" }
+        $resvInfo = if ($null -ne $ord.ReserveM) { (U " | Gi\u1eef l\u1ea1i: ") + (Format-RssMillionShort ([double]$ord.ReserveM)) + "/Box" } else { "" }
+        $lblSelInfo.Text = "[" + $ord.Id + "] " + $ord.Customer + " (KD " + $srvDisp + " | Thu" + (U "\u1ebf ") + $ord.TaxPct + "%" + $resvInfo + ")" + $doneAt + $noteTxt
+        $tbDelF.Text = [string]$ord.DeliveredFood
+        $tbDelW.Text = [string]$ord.DeliveredWood
+        $tbDelS.Text = [string]$ord.DeliveredStone
+        $tbDelG.Text = [string]$ord.DeliveredGold
     }
 
     $refreshOrdersGrid = {
         param([string]$keepId = "")
-        if (-not $keepId -and $dgvOrd.SelectedRows.Count -gt 0 -and $null -ne $dgvOrd.SelectedRows[0].Tag) {
-            $keepId = [string]$dgvOrd.SelectedRows[0].Tag.Id
-        }
         $stIdx = $cmbStatusFilter.SelectedIndex
         $q = $tbSearch.Text.Trim().ToLowerInvariant()
 
         $totCnt = $script:RssOrdersList.Count
-        $actCnt = 0; $doneCnt = 0; $cancCnt = 0; $totDeliveredM = 0.0
+        $actCnt = 0; $doneCnt = 0; $totDeliveredM = 0.0
         foreach ($o in $script:RssOrdersList) {
             if ($o.Status -eq "ACTIVE") { $actCnt++ }
             elseif ($o.Status -eq "DONE") { $doneCnt++ }
-            elseif ($o.Status -eq "CANCELLED") { $cancCnt++ }
             $totDeliveredM += ([double]$o.DeliveredFood + [double]$o.DeliveredWood + [double]$o.DeliveredStone + [double]$o.DeliveredGold)
         }
         $lblKpi.Text = (U "T\u1ed5ng: ") + $totCnt + (U " \u0111\u01a1n  \u2022  \u0110ang giao: ") + $actCnt +
-            (U "  \u2022  Ho\u00e0n th\u00e0nh: ") + $doneCnt + (U "  \u2022  \u0110\u00e3 h\u1ee7y: ") + $cancCnt +
-            (U "  \u2022  \u0110\u00e3 chuy\u1ec3n: ") + (Format-RssMillionShort $totDeliveredM)
+            (U "  \u2022  Ho\u00e0n th\u00e0nh: ") + $doneCnt + (U "  \u2022  \u0110\u00e3 giao: ") + (Format-RssMillionShort $totDeliveredM)
 
         $dgvOrd.SuspendLayout()
         try {
@@ -3114,43 +2146,33 @@ function Show-OrderHistoryDialog {
             $selRow = -1
             foreach ($o in $script:RssOrdersList) {
                 if ($stIdx -eq 1 -and $o.Status -ne "ACTIVE")    { continue }
-                if ($stIdx -eq 2 -and $o.Status -ne "PENDING")   { continue }
-                if ($stIdx -eq 3 -and $o.Status -ne "DONE")      { continue }
-                if ($stIdx -eq 4 -and $o.Status -ne "CANCELLED") { continue }
+                if ($stIdx -eq 2 -and $o.Status -ne "DONE")      { continue }
+                if ($stIdx -eq 3 -and $o.Status -ne "CANCELLED") { continue }
                 if ($q) {
-                    $hay = ($o.Id + " " + $o.Customer + " " + $o.Server + " " + $o.CoordX + "," + $o.CoordY + " " + $o.Note + " " + ($o.Boxes -join " ")).ToLowerInvariant()
+                    $hay = ($o.Id + " " + $o.Customer + " " + $o.Server + " " + $o.Note + " " + ($o.Boxes -join " ")).ToLowerInvariant()
                     if (-not $hay.Contains($q)) { continue }
-                }
-                $timesStr = [string]$o.CreatedAt
-                if ($o.UpdatedAt -and $o.UpdatedAt -ne $o.CreatedAt) {
-                    $uShort = if ($o.UpdatedAt.Length -ge 16) { $o.UpdatedAt.Substring(11) } else { $o.UpdatedAt }
-                    $timesStr += (" / " + $uShort)
                 }
                 $locStr = $(if ($o.Server) { "#" + $o.Server } else { "--" })
                 if ($o.CoordX -or $o.CoordY) { $locStr += " (" + $o.CoordX + "," + $o.CoordY + ")" }
-                $ordStr = "L:" + (Format-RssMillionShort $o.TargetFood) +
-                    " G:" + (Format-RssMillionShort $o.TargetWood) +
-                    " D:" + (Format-RssMillionShort $o.TargetStone) +
-                    " V:" + (Format-RssMillionShort $o.TargetGold)
-                $delStr = "L:" + (Format-RssMillionShort $o.DeliveredFood) +
-                    " G:" + (Format-RssMillionShort $o.DeliveredWood) +
-                    " D:" + (Format-RssMillionShort $o.DeliveredStone) +
-                    " V:" + (Format-RssMillionShort $o.DeliveredGold)
+                $rssStr = "L:" + (Format-RssMillionShort $o.TargetFood) +
+                    " | G:" + (Format-RssMillionShort $o.TargetWood) +
+                    " | D:" + (Format-RssMillionShort $o.TargetStone) +
+                    " | V:" + (Format-RssMillionShort $o.TargetGold)
+                $netTot = [double]$o.NetFood + [double]$o.NetWood + [double]$o.NetStone + [double]$o.NetGold
+                $afterTaxStr = (Format-RssMillionShort $netTot) + " (-" + $o.TaxPct + "%)"
                 $bxStr = if ($o.Boxes -and $o.Boxes.Count -gt 0) {
                     if ($o.Boxes.Count -le 3) { $o.Boxes -join ", " } else { ($o.Boxes[0..1] -join ", ") + " (+" + ($o.Boxes.Count - 2) + ")" }
                 } else { "--" }
                 $pct   = Get-RssOrderProgressPct $o
                 $stLbl = Get-RssOrderStatusLabel $o.Status
 
-                $rIdx = $dgvOrd.Rows.Add($o.Id, $timesStr, $o.Customer, $locStr, $ordStr, $delStr, "$pct%", $stLbl, $bxStr)
+                $rIdx = $dgvOrd.Rows.Add($o.Id, $o.CreatedAt, $o.Customer, $locStr, $rssStr, $afterTaxStr, $bxStr, "$pct%", $stLbl)
                 $dgvOrd.Rows[$rIdx].Tag = $o
-                $dgvOrd.Rows[$rIdx].Cells["Delivered"].Style.ForeColor = [System.Drawing.Color]::FromArgb(147, 197, 253)
+                $dgvOrd.Rows[$rIdx].Cells["AfterTax"].Style.ForeColor = [System.Drawing.Color]::FromArgb(74, 222, 128)
                 if ($o.Status -eq "DONE") {
                     $dgvOrd.Rows[$rIdx].Cells["Status"].Style.ForeColor = [System.Drawing.Color]::FromArgb(74, 222, 128)
                 } elseif ($o.Status -eq "CANCELLED") {
                     $dgvOrd.Rows[$rIdx].Cells["Status"].Style.ForeColor = [System.Drawing.Color]::FromArgb(248, 113, 113)
-                } elseif ($o.Status -eq "PENDING") {
-                    $dgvOrd.Rows[$rIdx].Cells["Status"].Style.ForeColor = [System.Drawing.Color]::FromArgb(250, 204, 21)
                 } else {
                     $dgvOrd.Rows[$rIdx].Cells["Status"].Style.ForeColor = [System.Drawing.Color]::FromArgb(96, 165, 250)
                 }
@@ -3174,130 +2196,48 @@ function Show-OrderHistoryDialog {
     $btnSaveProg.Add_Click({
         $ord = & $getSelectedOrder
         if ($null -eq $ord) { return }
-        $nowStr = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
         $ord.DeliveredFood  = Parse-DecimalInputM $tbDelF.Text
         $ord.DeliveredWood  = Parse-DecimalInputM $tbDelW.Text
         $ord.DeliveredStone = Parse-DecimalInputM $tbDelS.Text
         $ord.DeliveredGold  = Parse-DecimalInputM $tbDelG.Text
-        $ord.UpdatedAt      = $nowStr
         if ((Get-RssOrderProgressPct $ord) -ge 100 -and $ord.Status -eq "ACTIVE") {
             $ord.Status      = "DONE"
-            $ord.CompletedAt = $nowStr
-            if (Get-Command Stop-RssOrderExecution -ErrorAction SilentlyContinue) {
-                [void](Stop-RssOrderExecution $ord)
-            }
+            $ord.CompletedAt = (Get-Date -Format "yyyy-MM-dd HH:mm:ss")
         }
         Save-RssOrdersToDisk
-        if (Get-Command Write-AppLog -ErrorAction SilentlyContinue) {
-            Write-AppLog "DON_HANG" ((U "C\u1eadp nh\u1eadt ti\u1ebfn \u0111\u1ed9 \u0111\u01a1n [") + $ord.Id + "]: " + (Get-RssOrderProgressPct $ord) + "%")
-        }
-        & $refreshOrdersGrid $ord.Id
-    })
-
-    $btnExecHist.Add_Click({
-        $ord = & $getSelectedOrder
-        if ($null -eq $ord) { return }
-        if ($ord.Status -notin @("PENDING", "ACTIVE")) {
-            [System.Windows.Forms.MessageBox]::Show(
-                (U "Ch\u1ec9 c\u00f3 th\u1ec3 [Th\u1ef1c Hi\u1ec7n] \u0111\u01a1n \u1edf tr\u1ea1ng th\u00e1i [\u0110ang ch\u1edd] ho\u1eb7c ti\u1ebfp t\u1ee5c \u0111\u01a1n [\u0110ang giao]."),
-                (U "Th\u00f4ng b\u00e1o")
-            ) | Out-Null
-            return
-        }
-        $cx = ([string]$ord.CoordX).Trim()
-        $cy = ([string]$ord.CoordY).Trim()
-        $totTgt = [double]$ord.TargetFood + [double]$ord.TargetWood + [double]$ord.TargetStone + [double]$ord.TargetGold
-        if ((-not ($cx -match '^\d+$')) -or (-not ($cy -match '^\d+$')) -or [int]$cx -lt 0 -or [int]$cx -gt 1200 -or [int]$cy -lt 0 -or [int]$cy -gt 1200 -or (-not $ord.Boxes) -or @($ord.Boxes).Count -lt 1 -or $totTgt -le 0.001) {
-            [System.Windows.Forms.MessageBox]::Show(
-                (U "\u0110\u01a1n ch\u01b0a \u0111\u1ee7 T\u1ecda \u0111\u1ed9 X, Y (0..1200), Box ho\u1eb7c s\u1ed1 l\u01b0\u1ee3ng T\u00e0i nguy\u00ean. H\u00e3y b\u1ea5m [S\u1eeda \u0110\u01a1n] \u0111\u1ec3 b\u1ed5 sung!"),
-                (U "Thi\u1ebfu th\u00f4ng tin \u0111\u01a1n")
-            ) | Out-Null
-            return
-        }
-        if (Get-Command Get-ActiveOrderBoxConflict -ErrorAction SilentlyContinue) {
-            $conflicts = @(Get-ActiveOrderBoxConflict -BoxNames @($ord.Boxes) -ExcludeOrderId $ord.Id)
-            if ($conflicts.Count -gt 0) {
-                $confParts = @()
-                foreach ($cf in $conflicts) {
-                    $confParts += ("- " + $cf.OrderId + ": " + (@($cf.ConflictingBoxes) -join ", "))
-                }
-                $confAns = [System.Windows.Forms.MessageBox]::Show(
-                    ((U "C\u00e1c Box sau \u0111ang ch\u1ea1y \u0111\u01a1n kh\u00e1c:`n") + ($confParts -join "`n") + (U "`n`nChuy\u1ec3n c\u00e1c Box n\u00e0y sang th\u1ef1c hi\u1ec7n \u0111\u01a1n [") + $ord.Id + "]?"),
-                    (U "Xung \u0111\u1ed9t Box \u0111ang giao"),
-                    [System.Windows.Forms.MessageBoxButtons]::YesNo,
-                    [System.Windows.Forms.MessageBoxIcon]::Warning
-                )
-                if ($confAns -ne [System.Windows.Forms.DialogResult]::Yes) { return }
-                if (Get-Command Resolve-ActiveOrderBoxConflicts -ErrorAction SilentlyContinue) {
-                    [void](Resolve-ActiveOrderBoxConflicts -BoxNames @($ord.Boxes) -ExcludeOrderId $ord.Id -AutoConfirm)
-                }
-            }
-        }
-        if (Get-Command Start-RssOrderExecution -ErrorAction SilentlyContinue) {
-            [void](Start-RssOrderExecution -Order $ord -AutoConfirm)
-        } else {
-            $nowStr = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
-            $ord.Status = "ACTIVE"
-            if (-not $ord.StartedAt) { $ord.StartedAt = $nowStr }
-            $ord.UpdatedAt = $nowStr
-            Save-RssOrdersToDisk
-            if (Get-Command Start-SelectedBoxesStaggered -ErrorAction SilentlyContinue) {
-                Start-SelectedBoxesStaggered @($ord.Boxes)
-            }
-        }
-        Refresh-AllBoxesGrid
+        Write-AppLog "DON_HANG" ((U "C\u1eadp nh\u1eadt ti\u1ebfn \u0111\u1ed9 \u0111\u01a1n [") + $ord.Id + "]: " + (Get-RssOrderProgressPct $ord) + "%")
         & $refreshOrdersGrid $ord.Id
     })
 
     $btnMarkDone.Add_Click({
         $ord = & $getSelectedOrder
         if ($null -eq $ord) { return }
-        $nowStr = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
-        if ($ord.Status -eq "ACTIVE") {
-            if (Get-Command Invoke-OrderDeliveryLogPollStep -ErrorAction SilentlyContinue) {
-                [void](Invoke-OrderDeliveryLogPollStep)
-            }
-            if (Get-Command Stop-RssOrderExecution -ErrorAction SilentlyContinue) {
-                [void](Stop-RssOrderExecution $ord)
-            }
-        }
         $ord.DeliveredFood  = [double]$ord.TargetFood
         $ord.DeliveredWood  = [double]$ord.TargetWood
         $ord.DeliveredStone = [double]$ord.TargetStone
         $ord.DeliveredGold  = [double]$ord.TargetGold
         $ord.Status         = "DONE"
-        $ord.CompletedAt    = $nowStr
-        $ord.UpdatedAt      = $nowStr
-        if ($null -ne $ord.PerBoxDetails) {
-            foreach ($pb in @($ord.PerBoxDetails)) {
-                if ($null -ne $pb -and $pb.State -ne "REASSIGNED") {
-                    $pb.State     = "DONE"
-                    $pb.UpdatedAt = $nowStr
-                }
-            }
-        }
+        $ord.CompletedAt    = (Get-Date -Format "yyyy-MM-dd HH:mm:ss")
         Save-RssOrdersToDisk
-        if (Get-Command Write-AppLog -ErrorAction SilentlyContinue) {
-            Write-AppLog "DON_HANG" ((U "\u0110\u00e1nh d\u1ea5u HO\u00c0N TH\u00c0NH \u0111\u01a1n [") + $ord.Id + "] - " + $ord.Customer)
-        }
+        Write-AppLog "DON_HANG" ((U "\u0110\u00e1nh d\u1ea5u HO\u00c0N TH\u00c0NH \u0111\u01a1n [") + $ord.Id + "] - " + $ord.Customer)
+        & $refreshOrdersGrid $ord.Id
+    })
+
+    $btnMarkAct.Add_Click({
+        $ord = & $getSelectedOrder
+        if ($null -eq $ord) { return }
+        $ord.Status      = "ACTIVE"
+        $ord.CompletedAt = ""
+        Save-RssOrdersToDisk
         & $refreshOrdersGrid $ord.Id
     })
 
     $btnMarkCanc.Add_Click({
         $ord = & $getSelectedOrder
         if ($null -eq $ord) { return }
-        if (Get-Command Cancel-RssOrderRecord -ErrorAction SilentlyContinue) {
-            [void](Cancel-RssOrderRecord $ord)
-        } else {
-            $nowStr = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
-            $ord.Status      = "CANCELLED"
-            $ord.CancelledAt = $nowStr
-            $ord.UpdatedAt   = $nowStr
-            Save-RssOrdersToDisk
-            if (Get-Command Write-AppLog -ErrorAction SilentlyContinue) {
-                Write-AppLog "DON_HANG" ((U "\u0110\u00e3 h\u1ee7y \u0111\u01a1n [") + $ord.Id + "] - " + $ord.Customer)
-            }
-        }
+        $ord.Status = "CANCELLED"
+        Save-RssOrdersToDisk
+        Write-AppLog "DON_HANG" ((U "\u0110\u00e3 h\u1ee7y \u0111\u01a1n [") + $ord.Id + "] - " + $ord.Customer)
         & $refreshOrdersGrid $ord.Id
     })
 
@@ -3313,21 +2253,21 @@ function Show-OrderHistoryDialog {
             foreach ($bx in @($ord.Boxes)) { Launch-AccountBox $bx }
         }
         Refresh-AllBoxesGrid
-        if (Get-Command Write-AppLog -ErrorAction SilentlyContinue) {
-            Write-AppLog "DON_HANG" ((U "\u0110\u00e3 m\u1edf ") + $ord.Boxes.Count + (U " Box cho \u0111\u01a1n [") + $ord.Id + "]: " + ($ord.Boxes -join ", "))
-        }
+        Write-AppLog "DON_HANG" ((U "\u0110\u00e3 m\u1edf ") + $ord.Boxes.Count + (U " Box cho \u0111\u01a1n [") + $ord.Id + "]: " + ($ord.Boxes -join ", "))
     })
 
     $btnNewOrd.Add_Click({
-        [void](Show-CreateOrderDialog $null)
-        & $refreshOrdersGrid ""
+        if (Show-CreateOrderDialog $null) {
+            & $refreshOrdersGrid ""
+        }
     })
 
     $btnEditOrd.Add_Click({
         $ord = & $getSelectedOrder
         if ($null -eq $ord) { return }
-        [void](Show-CreateOrderDialog $ord)
-        & $refreshOrdersGrid $ord.Id
+        if (Show-CreateOrderDialog $ord) {
+            & $refreshOrdersGrid $ord.Id
+        }
     })
 
     $btnDelOrd.Add_Click({
@@ -3340,9 +2280,6 @@ function Show-OrderHistoryDialog {
             [System.Windows.Forms.MessageBoxIcon]::Warning
         )
         if ($ans -eq [System.Windows.Forms.DialogResult]::Yes) {
-            if ($ord.Status -eq "ACTIVE" -and (Get-Command Stop-RssOrderExecution -ErrorAction SilentlyContinue)) {
-                [void](Stop-RssOrderExecution $ord)
-            }
             $script:RssOrdersList.Remove($ord)
             Save-RssOrdersToDisk
             & $refreshOrdersGrid ""
@@ -3355,51 +2292,25 @@ function Show-OrderHistoryDialog {
         $sfd.Filter = "CSV Files (*.csv)|*.csv"
         $sfd.FileName = "Zigp_Orders_" + (Get-Date -Format "yyyyMMdd") + ".csv"
         if ($sfd.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
-            [void](Export-RssOrdersToCsv -FilePath $sfd.FileName)
+            $lines = @("OrderId,CreatedAt,CompletedAt,Customer,Server,CoordX,CoordY,TaxPct,ReservePerBoxM,TargetFoodM,TargetWoodM,TargetStoneM,TargetGoldM,NetFoodM,NetWoodM,NetStoneM,NetGoldM,DeliveredFoodM,DeliveredWoodM,DeliveredStoneM,DeliveredGoldM,Boxes,Status,Note")
+            foreach ($o in $script:RssOrdersList) {
+                $esc = { param($v) '"' + (([string]$v) -replace '"', '""') + '"' }
+                $lines += @(
+                    (& $esc $o.Id), (& $esc $o.CreatedAt), (& $esc $o.CompletedAt), (& $esc $o.Customer),
+                    (& $esc $o.Server), (& $esc $o.CoordX), (& $esc $o.CoordY), $o.TaxPct, $o.ReserveM,
+                    $o.TargetFood, $o.TargetWood, $o.TargetStone, $o.TargetGold,
+                    $o.NetFood, $o.NetWood, $o.NetStone, $o.NetGold,
+                    $o.DeliveredFood, $o.DeliveredWood, $o.DeliveredStone, $o.DeliveredGold,
+                    (& $esc ($o.Boxes -join ";")), (& $esc (Get-RssOrderStatusLabel $o.Status)), (& $esc $o.Note)
+                ) -join ","
+            }
+            [System.IO.File]::WriteAllLines($sfd.FileName, $lines, (New-Object System.Text.UTF8Encoding($true)))
+            Write-AppLog "DON_HANG" ((U "\u0110\u00e3 xu\u1ea5t ") + $script:RssOrdersList.Count + (U " \u0111\u01a1n ra file CSV."))
         }
     })
 
     $btnCloseH.Add_Click({ $dlg.Close() })
 
-    $script:OrderHistoryRefreshing = $false
-    $script:OrderHistoryRefreshCallback = {
-        if ($script:OrderHistoryRefreshing) { return }
-        if ($null -eq $dlg -or $dlg.IsDisposed -or (-not $dlg.Visible)) { return }
-        $script:OrderHistoryRefreshing = $true
-        try {
-            & $refreshOrdersGrid ""
-        } finally {
-            $script:OrderHistoryRefreshing = $false
-        }
-    }
-
-    $histLiveTimer = New-Object System.Windows.Forms.Timer
-    $histLiveTimer.Interval = 2500
-    $histLiveTimer.Add_Tick({
-        if ($null -eq $dlg -or $dlg.IsDisposed -or (-not $dlg.Visible)) { return }
-        if (Get-Command Invoke-OrderDeliveryLogPollStep -ErrorAction SilentlyContinue) {
-            if (Invoke-OrderDeliveryLogPollStep) {
-                if ($script:OrderHistoryRefreshCallback -is [scriptblock]) {
-                    try { & $script:OrderHistoryRefreshCallback } catch {}
-                }
-            }
-        }
-    })
-    $dlg.Add_Shown({
-        if ($env:ZIGP_TEST_MODE -ne "1") {
-            $histLiveTimer.Start()
-        }
-    })
-    $dlg.Add_FormClosed({
-        try { $histLiveTimer.Stop(); $histLiveTimer.Dispose() } catch {}
-        $script:OrderHistoryRefreshCallback = $null
-    })
-
     & $refreshOrdersGrid ""
-    try {
-        [void]$dlg.ShowDialog($form)
-    } finally {
-        try { $histLiveTimer.Stop(); $histLiveTimer.Dispose() } catch {}
-        $script:OrderHistoryRefreshCallback = $null
-    }
+    [void]$dlg.ShowDialog($form)
 }

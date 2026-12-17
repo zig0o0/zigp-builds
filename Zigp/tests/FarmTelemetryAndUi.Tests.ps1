@@ -26,7 +26,7 @@ Describe "R2: Gathering Commander Telemetry & Display (4+ Active Marches)" {
         $script:IsoRoot = Join-Path (Get-Item "TestDrive:\").FullName "iso_tel_ui"
         New-Item -ItemType Directory -Path (Join-Path $script:IsoRoot "config"), (Join-Path $script:IsoRoot "logs"), (Join-Path $script:IsoRoot "Accounts"), (Join-Path $script:IsoRoot "assets\icons\portraits") -Force | Out-Null
 
-        foreach ($fn in @("hero_1.png", "hero_3.png", "hero_10.png", "hero_11.png", "hero_36.png", "hero_61.png")) {
+        foreach ($fn in @("hero_1.png", "hero_3.png", "hero_10.png", "hero_11.png", "hero_15.png", "hero_24.png", "hero_34.png", "hero_36.png", "hero_38.png", "hero_61.png")) {
             $srcPng = Join-Path $script:RepoRoot ("assets\icons\portraits\" + $fn)
             if ([System.IO.File]::Exists($srcPng)) {
                 Copy-Item -LiteralPath $srcPng -Destination (Join-Path $script:IsoRoot "assets\icons\portraits\$fn") -Force
@@ -162,6 +162,94 @@ Describe "R2: Gathering Commander Telemetry & Display (4+ Active Marches)" {
             $telEmpty = Get-LiveSessionBoxTelemetry -AccName "Acc_NonExistent_XYZ" -LaunchUtc ([DateTime]::UtcNow) -WasAlreadyRunning $false
             @($telEmpty.FarmActiveHeroIds).Count | Should Be 0
             [int]$telEmpty.FarmActiveMarches | Should Be 0
+        }
+
+        It "simulates 4/4 (34,24,38,15), 5/5, and 6/6 AutoFogFarmStat logs across SaveState, LiveTelemetry, and DisplayModel" {
+            $launchUtc = [DateTime]::UtcNow.AddMinutes(-5)
+            $cases = @(
+                @{ Box = "Acc_Sim_44"; Active = 4; Max = 4; Idle = "7|334641"; Csv = "34,24,38,15";          Expected = @(34, 24, 38, 15) },
+                @{ Box = "Acc_Sim_55"; Active = 5; Max = 5; Idle = "4|210000"; Csv = "34,24,38,15,1";        Expected = @(34, 24, 38, 15, 1) },
+                @{ Box = "Acc_Sim_66"; Active = 6; Max = 6; Idle = "2|120000"; Csv = "34,24,38,15,1,3";      Expected = @(34, 24, 38, 15, 1, 3) }
+            )
+
+            foreach ($c in $cases) {
+                $line = '{"1":"' + $c.Active + '/' + $c.Max + '","2":"' + $c.Idle + '","3":"' + $c.Csv + '","E":"AutoFogFarmStat"}'
+                [void](Write-BoxLogLines -AccountsDir $AccountsRoot -BoxName $c.Box -Lines @($line))
+
+                $sv = Get-BoxScoutSaveState $c.Box
+                [int]$sv.FarmActiveMarches | Should Be $c.Active
+                [int]$sv.FarmMaxMarches    | Should Be $c.Max
+                @($sv.FarmActiveHeroIds).Count | Should Be $c.Expected.Count
+                for ($i = 0; $i -lt $c.Expected.Count; $i++) {
+                    [int]$sv.FarmActiveHeroIds[$i] | Should Be $c.Expected[$i]
+                }
+
+                $tel = Get-LiveSessionBoxTelemetry -AccName $c.Box -LaunchUtc $launchUtc -WasAlreadyRunning $false
+                [int]$tel.FarmActiveMarches | Should Be $c.Active
+                [int]$tel.FarmMaxMarches    | Should Be $c.Max
+                @($tel.FarmActiveHeroIds).Count | Should Be $c.Expected.Count
+                for ($i = 0; $i -lt $c.Expected.Count; $i++) {
+                    [int]$tel.FarmActiveHeroIds[$i] | Should Be $c.Expected[$i]
+                }
+
+                $model = Get-FarmGatheringCommanderDisplayModel $sv
+                [int]$model.ActiveMarches | Should Be $c.Active
+                [int]$model.MaxMarches    | Should Be $c.Max
+                @($model.Commanders).Count | Should Be $c.Expected.Count
+                for ($i = 0; $i -lt $c.Expected.Count; $i++) {
+                    [int]$model.Commanders[$i].HeroId | Should Be $c.Expected[$i]
+                    $model.Commanders[$i].Name | Should Not BeNullOrEmpty
+                    $model.Commanders[$i].HasPortraitFile | Should Be $true
+                }
+            }
+        }
+
+        It "falls back to 4 distinct AutoFogFarm dispatches when field '3' is '0' or '' and FarmActiveMarches == 4, and guards 0/4" {
+            $launchUtc = [DateTime]::UtcNow.AddMinutes(-5)
+            $dispatches = @(
+                '{"1":"1|5","2":"34|80000","3":"1000,1000|5|50000","E":"AutoFogFarm"}',
+                '{"1":"2|5","2":"24|80000","3":"1010,1010|6|50000","E":"AutoFogFarm"}',
+                '{"1":"3|5","2":"38|80000","3":"1020,1020|7|50000","E":"AutoFogFarm"}',
+                '{"1":"4|5","2":"15|80000","3":"1030,1030|8|50000","E":"AutoFogFarm"}'
+            )
+
+            foreach ($fbCase in @(
+                @{ Box = "Acc_Fallback_ZeroCsv"; Stat = '{"1":"4/4","2":"7|334641","3":"0","E":"AutoFogFarmStat"}' },
+                @{ Box = "Acc_Fallback_EmptyCsv"; Stat = '{"1":"4/4","2":"7|334641","3":"","E":"AutoFogFarmStat"}' }
+            )) {
+                [void](Write-BoxLogLines -AccountsDir $AccountsRoot -BoxName $fbCase.Box -Lines ($dispatches + @($fbCase.Stat)))
+
+                $sv = Get-BoxScoutSaveState $fbCase.Box
+                [int]$sv.FarmActiveMarches | Should Be 4
+                @($sv.FarmActiveHeroIds).Count | Should Be 4
+                [int]$sv.FarmActiveHeroIds[0] | Should Be 34
+                [int]$sv.FarmActiveHeroIds[1] | Should Be 24
+                [int]$sv.FarmActiveHeroIds[2] | Should Be 38
+                [int]$sv.FarmActiveHeroIds[3] | Should Be 15
+
+                $tel = Get-LiveSessionBoxTelemetry -AccName $fbCase.Box -LaunchUtc $launchUtc -WasAlreadyRunning $false
+                [int]$tel.FarmActiveMarches | Should Be 4
+                @($tel.FarmActiveHeroIds).Count | Should Be 4
+                [int]$tel.FarmActiveHeroIds[0] | Should Be 34
+                [int]$tel.FarmActiveHeroIds[3] | Should Be 15
+            }
+
+            # Guard: 0/4 with "3":"0" and historical AutoFogFarm dispatches must still resolve 0 active heroes
+            $guardBox = "Acc_Guard_ZeroActive"
+            [void](Write-BoxLogLines -AccountsDir $AccountsRoot -BoxName $guardBox -Lines ($dispatches + @(
+                '{"1":"0/4","2":"7|334641","3":"0","E":"AutoFogFarmStat"}'
+            )))
+
+            $svGuard = Get-BoxScoutSaveState $guardBox
+            [int]$svGuard.FarmActiveMarches | Should Be 0
+            @($svGuard.FarmActiveHeroIds).Count | Should Be 0
+
+            $telGuard = Get-LiveSessionBoxTelemetry -AccName $guardBox -LaunchUtc $launchUtc -WasAlreadyRunning $false
+            [int]$telGuard.FarmActiveMarches | Should Be 0
+            @($telGuard.FarmActiveHeroIds).Count | Should Be 0
+
+            $directZero = Resolve-AutoFarmActiveHeroIds $true ([int[]]@()) 0 ([int[]]@(34, 24, 38, 15))
+            @($directZero).Count | Should Be 0
         }
     }
 
@@ -314,6 +402,123 @@ Describe "R2: Gathering Commander Telemetry & Display (4+ Active Marches)" {
             # Switching to empty details also clears active heroes cleanly
             Show-EmptyCharacterDetails "" $null $null
             @($script:CurFarmActiveHeroes).Count | Should Be 0
+        }
+
+        It "verifies 4/4 (34,24,38,15), 5/5, 6/6 Row 17 text/tooltip/portraits, DrawToBitmap, ColumnWidthChanged height sync, and Show-EmptyCharacterDetails ToolTipText reset" {
+            $charObj = [pscustomobject]@{
+                RoleId = "223344556"; GovernorName = "GovFarm4"; Server = "#1002"; CityHallText = "Lv25"; Power = 22000000L
+                HasSnapshot = $true; VipLevel = 11; ApCurrent = 1000; ApMax = 1000; AllianceName = "[ZIGP]"; CivName = "China"
+                Food = 1000000L; Wood = 1000000L; Stone = 500000L; Gold = 250000L; Gem = 1000L
+                HeroIds = @(34, 24, 38, 15, 1, 3); HeroCount = 6; ScoutFindCount = 0; SaveTime = "2026-12-17 15:00:00"
+            }
+            $rep = [pscustomobject]@{
+                Characters = @($charObj); ActiveRoleId = "223344556"; TargetRoleId = "223344556"; TargetRoleToken = "MANUAL"
+                GovernorName = "GovFarm4"; Power = 22000000L; VipLevel = 11; ApCurrent = 1000; ApMax = 1000
+                AllianceName = "[ZIGP]"; CivName = "China"; Region = "Global"
+                FarmedMailCount = 4; FarmedFood = 150000L; FarmedWood = 100000L; FarmedStone = 0L; FarmedGold = 0L
+                CityPosStr = "X:210 Y:210"; MailCount = 2; UnreadMailCount = 0; EquipFileKB = 12; QueueEntries = 1
+                LatestMailSub = "Gather Report"; TutorialState = "Done"; AppUid = "998877"; OpenId = "oid_2"
+                TokenExpireStr = "--"; WindowRes = "800 x 450"; GraphicLevel = 1; ClientVersion = "1.0.85"; SaveSizeMB = 50
+                IdfaOnDisk = "idfa"; GidOnDisk = "gid"; InstallIdOnDisk = "inst"
+            }
+            $entry = [pscustomobject]@{
+                Label = "TestBox4"; OnboardingMode = "GUEST"; Username = ""; LoginStatus = ""; Proxy = ""; Idfa = "idfa"; Gid = "gid"
+            }
+
+            $form.CreateControl()
+            $dgvInfo.CreateControl()
+
+            $uiCases = @(
+                @{ Box = "Acc_Ui_44"; Active = 4; Max = 4; Idle = "7|334641"; Csv = "34,24,38,15";     ExpectedIds = @(34, 24, 38, 15) },
+                @{ Box = "Acc_Ui_55"; Active = 5; Max = 5; Idle = "4|210000"; Csv = "34,24,38,15,1";   ExpectedIds = @(34, 24, 38, 15, 1) },
+                @{ Box = "Acc_Ui_66"; Active = 6; Max = 6; Idle = "2|120000"; Csv = "34,24,38,15,1,3"; ExpectedIds = @(34, 24, 38, 15, 1, 3) }
+            )
+
+            foreach ($uc in $uiCases) {
+                [void](Write-BoxLogLines -AccountsDir $AccountsRoot -BoxName $uc.Box -Lines @(
+                    '{"1":"' + $uc.Active + '/' + $uc.Max + '","2":"' + $uc.Idle + '","3":"' + $uc.Csv + '","E":"AutoFogFarmStat"}'
+                ))
+                $svUi = Get-BoxScoutSaveState $uc.Box
+                $dispUi = Get-FarmGatheringCommanderDisplayModel $svUi
+
+                Show-RealCharacterDetails $uc.Box $charObj $rep $entry $null
+
+                $dgvInfo.Rows.Count | Should BeGreaterThan 18
+                ([string]$dgvInfo.Rows[17].Cells[1].Value -match ($uc.Active.ToString() + '/' + $uc.Max.ToString() + '\s+' + (U "\u0111\u1ea1o"))) | Should Be $true
+                @($script:CurFarmActiveHeroes).Count | Should Be $uc.ExpectedIds.Count
+                foreach ($h in $script:CurFarmActiveHeroes) {
+                    $h.HasPortraitFile | Should Be $true
+                }
+
+                $baseH = $dgvInfo.RowTemplate.Height
+                $expectedH = Get-FarmInfoRowHeight $uc.ExpectedIds.Count $dgvInfo.Columns[1].Width $baseH
+                $dgvInfo.Rows[17].Height | Should Be $expectedH
+                ($dgvInfo.Rows[17].Height -gt $baseH) | Should Be $true
+
+                $tip = [string]$dgvInfo.Rows[17].Cells[1].ToolTipText
+                $tip | Should Not BeNullOrEmpty
+                foreach ($cmd in $dispUi.Commanders) {
+                    ($tip -match [regex]::Escape([string]$cmd.Name)) | Should Be $true
+                }
+
+                $dgvInfo.FirstDisplayedScrollingRowIndex = 14
+                $bmp = New-Object System.Drawing.Bitmap (320, 460)
+                try {
+                    $dgvInfo.DrawToBitmap($bmp, (New-Object System.Drawing.Rectangle (0, 0, 310, 442)))
+                } finally {
+                    $bmp.Dispose()
+                }
+            }
+
+            # Re-select 4/4 (34,24,38,15) and verify DrawToBitmap cached all 4 hero portraits
+            Show-RealCharacterDetails "Acc_Ui_44" $charObj $rep $entry $null
+            $dgvInfo.FirstDisplayedScrollingRowIndex = 14
+            $bmp4 = New-Object System.Drawing.Bitmap (320, 460)
+            try {
+                $dgvInfo.DrawToBitmap($bmp4, (New-Object System.Drawing.Rectangle (0, 0, 310, 442)))
+            } finally {
+                $bmp4.Dispose()
+            }
+            foreach ($hid4 in @(34, 24, 38, 15)) {
+                $matchKey = @($script:HeroPortraitBitmapCache.Keys | Where-Object { $_ -match ("hero_" + $hid4 + "\.png\|") })
+                $matchKey.Count | Should BeGreaterThan 0
+            }
+
+            # Column width resize simulation: narrowing Column 1 via Column 0 resize must dynamically grow Row 17 height via Get-FarmInfoRowHeight
+            $origCol0W = $dgvInfo.Columns[0].Width
+            try {
+                $wBefore = $dgvInfo.Columns[1].Width
+                $hBefore = $dgvInfo.Rows[17].Height
+                $dgvInfo.Columns[0].Width = 220
+                $wNarrow = $dgvInfo.Columns[1].Width
+                ($wNarrow -lt $wBefore) | Should Be $true
+                $expectedNarrowH = Get-FarmInfoRowHeight 4 $wNarrow $dgvInfo.RowTemplate.Height
+                $dgvInfo.Rows[17].Height | Should Be $expectedNarrowH
+                ($dgvInfo.Rows[17].Height -gt $hBefore) | Should Be $true
+
+                $dgvInfo.Columns[0].Width = $origCol0W
+                $wRestored = $dgvInfo.Columns[1].Width
+                $dgvInfo.Rows[17].Height | Should Be (Get-FarmInfoRowHeight 4 $wRestored $dgvInfo.RowTemplate.Height)
+            } finally {
+                $dgvInfo.Columns[0].Width = $origCol0W
+            }
+
+            # Switching to 0/4 active marches resets Row 17 height and clears ToolTipText
+            [void](Write-BoxLogLines -AccountsDir $AccountsRoot -BoxName "Acc_Ui_Idle4" -Lines @(
+                '{"1":"0/4","2":"7|334641","3":"0","E":"AutoFogFarmStat"}'
+            ))
+            Show-RealCharacterDetails "Acc_Ui_Idle4" $charObj $rep $entry $null
+            @($script:CurFarmActiveHeroes).Count | Should Be 0
+            $dgvInfo.Rows[17].Height | Should Be $dgvInfo.RowTemplate.Height
+            [string]$dgvInfo.Rows[17].Cells[1].ToolTipText | Should Be ""
+
+            # Re-populate 4/4, capture Row 17 reference, then verify Show-EmptyCharacterDetails resets ToolTipText to ""
+            Show-RealCharacterDetails "Acc_Ui_44" $charObj $rep $entry $null
+            $row17BeforeEmpty = $dgvInfo.Rows[17]
+            [string]$row17BeforeEmpty.Cells[1].ToolTipText | Should Not BeNullOrEmpty
+            Show-EmptyCharacterDetails "" $null $null
+            @($script:CurFarmActiveHeroes).Count | Should Be 0
+            [string]$row17BeforeEmpty.Cells[1].ToolTipText | Should Be ""
         }
     }
 }

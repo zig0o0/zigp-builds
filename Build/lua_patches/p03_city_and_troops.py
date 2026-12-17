@@ -119,8 +119,6 @@ def build_city_and_troops_patches(raw_cbr, raw_th, raw_cbh):
     kp24_PollPauseTasksFlag  = add_const(cbr_p24, 'PollPauseTasksFlag')
     kp24_AutoAccountOpsTick  = add_const(cbr_p24, 'AutoAccountOpsTick')
     kp24___rok_tasks_paused  = add_const(cbr_p24, '__rok_tasks_paused')
-    kp24_CarriageHandler     = add_const(cbr_p24, 'CarriageHandler')
-    kp24_AutoOrderTick       = add_const(cbr_p24, 'AutoOrderTick')
 
     # Slice off final [040] RETURN and append Auto-Harvest block at [040]
     p24_base_code  = cbr_p24['code'][:40]
@@ -458,26 +456,14 @@ def build_city_and_troops_patches(raw_cbr, raw_th, raw_cbh):
     # Also tick Con Duong Bao Thu (RiftScenario / CanyonLevel) Engine
     emit_c(ABx('GETGLOBAL', 4, kp24_ScenarioHandler))
     emit_c(ABC('TEST', 4, 0, 0))
-    jmp_c('tick_autoorder_c')
+    jmp_c('final_ret_c')
     emit_c(ABC('GETTABLE', 5, 4, RK(kp24_AutoRiftTick)))
     emit_c(ABC('TEST', 5, 0, 0))
-    jmp_c('tick_autoorder_c')
+    jmp_c('final_ret_c')
     emit_c(ABC('SELF', 5, 4, RK(kp24_AutoRiftTick)))
     emit_c(ABC('MOVE', 7, 1, 0))
     emit_c(ABC('MOVE', 8, 2, 0))
     emit_c(ABC('CALL', 5, 4, 1))
-
-    mark_c('tick_autoorder_c')
-    # Also tick 100% Background RSS Order Delivery Engine (CarriageHandler:AutoOrderTick(curTime))
-    emit_c(ABx('GETGLOBAL', 4, kp24_CarriageHandler))
-    emit_c(ABC('TEST', 4, 0, 0))
-    jmp_c('final_ret_c')
-    emit_c(ABC('GETTABLE', 5, 4, RK(kp24_AutoOrderTick)))
-    emit_c(ABC('TEST', 5, 0, 0))
-    jmp_c('final_ret_c')
-    emit_c(ABC('SELF', 5, 4, RK(kp24_AutoOrderTick)))
-    emit_c(ABC('MOVE', 7, 1, 0))
-    emit_c(ABC('CALL', 5, 3, 1))
 
     mark_c('final_ret_c')
     emit_c(ABC('RETURN', 0, 1, 0))

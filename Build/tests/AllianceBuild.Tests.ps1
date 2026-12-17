@@ -261,15 +261,14 @@ try {
                 Get-ChildItem -LiteralPath $sv -File -Force -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
             }
         }
+        if ($script:ScoutStateFileCache) { $script:ScoutStateFileCache.Clear() }
+        if ($script:LiveTelemetryCache) { $script:LiveTelemetryCache.Clear() }
         if ($script:AutoAllianceBuildAppliedBoxes) { $script:AutoAllianceBuildAppliedBoxes.Clear() }
         if (Get-Command Clear-AllBoxesPureManualMode -ErrorAction SilentlyContinue) {
             Clear-AllBoxesPureManualMode
         }
         Disable-AllBoxesAllAutomationFlags
         Update-LeftFuncCards
-        if ($script:PrefetchedLogDataCache) { $script:PrefetchedLogDataCache.Clear() }
-        if ($script:ScoutStateFileCache) { $script:ScoutStateFileCache.Clear() }
-        if ($script:LiveTelemetryCache) { $script:LiveTelemetryCache.Clear() }
     }
 
     Describe "Project Standards: AST Parse & 7-bit ASCII Compliance" {
@@ -298,33 +297,25 @@ try {
         }
     }
 
-    Describe "AC-1: MainForm Group 4 (4. Lien Minh / LIEN_MINH) Registration" {
+    Describe "AC-1: MainForm Group 3 (3. Xay Dung / XAY_DUNG) Registration" {
         BeforeEach {
             Reset-AllianceBuildTestState
         }
 
-        It "Places Xay Lien Minh (without angle brackets) in LIEN_MINH alongside Auto Lien Minh & Lien Minh, not in XAY_DUNG, and updates active row state" {
-            $grp = $script:FuncGroupMap["LIEN_MINH"]
+        It "Places <Xay Lien Minh> in XAY_DUNG alongside Auto Xay & Nghien Cuu Theo Lich and updates active row state" {
+            $grp = $script:FuncGroupMap["XAY_DUNG"]
             $grp | Should Not BeNullOrEmpty
-            $grp.TitleLabel.Text | Should Be (U "4. Li\u00ean Minh")
-
-            $grpBuild = $script:FuncGroupMap["XAY_DUNG"]
-            $grpBuild | Should Not BeNullOrEmpty
+            $grp.TitleLabel.Text | Should Be (U "3. X\u00e2y D\u1ef1ng")
 
             $alliBuildRow | Should Not BeNullOrEmpty
             $chkAutoAllianceBuild | Should Not BeNullOrEmpty
             $btnAllianceBuildGear | Should Not BeNullOrEmpty
-            $alliBuildRow.GroupKey | Should Be "LIEN_MINH"
+            $alliBuildRow.GroupKey | Should Be "XAY_DUNG"
 
             $titles = @($grp.Items | ForEach-Object { [string]$_.CheckBox.Title })
-            ($titles -contains (U "Auto Li\u00ean Minh")) | Should Be $true
-            ($titles -contains (U "Li\u00ean Minh")) | Should Be $true
-            ($titles -contains (U "X\u00e2y Li\u00ean Minh")) | Should Be $true
-            ($titles -contains (U "<X\u00e2y Li\u00ean Minh>")) | Should Be $false
-
-            $buildTitles = @($grpBuild.Items | ForEach-Object { [string]$_.CheckBox.Title })
-            ($buildTitles -contains (U "X\u00e2y Li\u00ean Minh")) | Should Be $false
-            ($buildTitles -contains (U "<X\u00e2y Li\u00ean Minh>")) | Should Be $false
+            ($titles -contains (U "Auto X\u00e2y")) | Should Be $true
+            ($titles -contains (U "Nghi\u00ean C\u1ee9u Theo L\u1ecbch")) | Should Be $true
+            ($titles -contains (U "<X\u00e2y Li\u00ean Minh>")) | Should Be $true
 
             $chkAutoAllianceBuild.Checked = $true
             Update-LeftFuncCards -StateOnly

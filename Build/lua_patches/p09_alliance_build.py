@@ -138,11 +138,6 @@ return function(self, curTime)
         return
     end
 
-    local function isObj(v)
-        local tv = type(v)
-        return tv == "table" or tv == "userdata"
-    end
-
     -- 1. Parse autoalli_build_cfg.txt
     local cfg = {
         BUILD_FLAG = 1,
@@ -383,7 +378,7 @@ return function(self, curTime)
                             local foundCfg = false
                             for i = 1, #mineCfgs do
                                 local cr = mineCfgs[i]
-                                if isObj(cr) and cr.Type == buildType then
+                                if type(cr) == "table" and cr.Type == buildType then
                                     buildNo = tonumber(cr.Num or cr.No) or 1
                                     foundCfg = true
                                     break
@@ -391,7 +386,7 @@ return function(self, curTime)
                             end
                             if not foundCfg then
                                 for _, cr in pairs(mineCfgs) do
-                                    if isObj(cr) and cr.Type == buildType then
+                                    if type(cr) == "table" and cr.Type == buildType then
                                         buildNo = tonumber(cr.Num or cr.No) or 1
                                         break
                                     end
@@ -403,7 +398,7 @@ return function(self, curTime)
                     local sx, sy = tx * 6.0, ty * 6.0
                     if UIHelper and UIHelper.ShowToRealPos then
                         local okR, rx, ry = pcall(UIHelper.ShowToRealPos, UIHelper, tx, ty)
-                        if okR and isObj(rx) then
+                        if okR and type(rx) == "table" then
                             local vx = tonumber(rx.x or rx.X)
                             local vy = tonumber(rx.y or rx.Y)
                             if vx and vy then sx, sy = vx, vy end
@@ -691,38 +686,17 @@ return function(self, curTime)
 
     local uCands = {}
     local siegeBld = const_pb and const_pb.SiegeWorkshop or nil
-    local siegeType = (UnitType and tonumber(UnitType.Siege)) or 4
-    local siegeIdSet = {}
-    if siegeBld ~= nil and TrainingHandler and TrainingHandler.GetUnitsForBuild then
-        local okSb, sbUnits = pcall(TrainingHandler.GetUnitsForBuild, TrainingHandler, siegeBld)
-        if okSb and type(sbUnits) == "table" then
-            for si = 1, #sbUnits do
-                local su = sbUnits[si]
-                if isObj(su) and su.unitId ~= nil then
-                    siegeIdSet[su.unitId] = true
-                end
-            end
-        end
-    end
-
     for i = 1, #rawUnits do
         local u = rawUnits[i]
-        if isObj(u) and u.unitId then
+        if type(u) == "table" and u.unitId then
             local uc = math.floor(tonumber(u.unitCount) or 0)
             if uc > 0 then
                 local uData = TrainingHandler.GetUnitData and TrainingHandler:GetUnitData(u.unitId) or nil
-                local isSiege = (siegeIdSet[u.unitId] == true)
+                local isSiege = false
                 local tier = 1
-                if isObj(uData) then
-                    local okF, bType, uType, uTier = pcall(function()
-                        return uData.BuildingType, uData.Type, uData.Tier
-                    end)
-                    if okF then
-                        if not isSiege then
-                            isSiege = ((siegeBld ~= nil and bType == siegeBld) or (tonumber(uType) == siegeType))
-                        end
-                        tier = tonumber(uTier) or 1
-                    end
+                if type(uData) == "table" then
+                    isSiege = ((siegeBld ~= nil and uData.BuildingType == siegeBld) or (tonumber(uData.Type) == 4))
+                    tier = tonumber(uData.Tier) or 1
                 end
                 if cfg.USE_SIEGE_ONLY ~= 1 or isSiege then
                     uCands[#uCands + 1] = {
@@ -797,20 +771,12 @@ return function(self, curTime)
         end
     end
 
-    local troopTag = nil
-    if UIDataWorldMapMgr and UIDataWorldMapMgr.GetCurCreateTroopTag then
-        local okTag, tVal = pcall(UIDataWorldMapMgr.GetCurCreateTroopTag, UIDataWorldMapMgr)
-        if okTag and type(tVal) == "string" and tVal ~= "" then
-            troopTag = tVal
-        end
-    end
-
     local okDispatch = false
     if picked.isMine and picked.isConstruct then
         if WorldMapHandler and WorldMapHandler.SetStayAfterBuild then
             pcall(WorldMapHandler.SetStayAfterBuild, WorldMapHandler, true)
         end
-        okDispatch = pcall(WorldMgr.DispatchTroopReq, WorldMgr, { [1] = bestHero.id }, sendUnits, troopTag, dstPos, picked.b.charId, false, nil, nil, cb, nil, nil, nil, true)
+        okDispatch = pcall(WorldMgr.DispatchTroopReq, WorldMgr, { [1] = bestHero.id }, sendUnits, nil, dstPos, picked.b.charId, false, nil, nil, cb, nil, nil, nil, true)
         if WorldMapHandler and WorldMapHandler.SetStayAfterBuild then
             pcall(WorldMapHandler.SetStayAfterBuild, WorldMapHandler, false)
         end
@@ -818,12 +784,12 @@ return function(self, curTime)
         if WorldMapHandler and WorldMapHandler.SetStayAfterBuild then
             pcall(WorldMapHandler.SetStayAfterBuild, WorldMapHandler, false)
         end
-        okDispatch = pcall(WorldMgr.DispatchTroopReq, WorldMgr, { [1] = bestHero.id }, sendUnits, troopTag, dstPos, picked.b.charId, false, nil, nil, cb, nil, nil, nil, true)
+        okDispatch = pcall(WorldMgr.DispatchTroopReq, WorldMgr, { [1] = bestHero.id }, sendUnits, nil, dstPos, picked.b.charId, false, nil, nil, cb, nil, nil, nil, true)
     else
         if WorldMapHandler and WorldMapHandler.SetStayAfterBuild then
             pcall(WorldMapHandler.SetStayAfterBuild, WorldMapHandler, false)
         end
-        okDispatch = pcall(WorldMgr.DispatchTroopReq, WorldMgr, { [1] = bestHero.id }, sendUnits, troopTag, dstPos, picked.b.charId, false, nil, nil, cb)
+        okDispatch = pcall(WorldMgr.DispatchTroopReq, WorldMgr, { [1] = bestHero.id }, sendUnits, nil, dstPos, picked.b.charId, false, nil, nil, cb)
     end
 
     if okDispatch then
@@ -831,7 +797,7 @@ return function(self, curTime)
         local ty = math.floor(picked.sy / 6.0 + 0.5)
         if UIHelper and UIHelper.RealToShowPos then
             local okT, rtx, rty = pcall(UIHelper.RealToShowPos, UIHelper, picked.sx, picked.sy)
-            if okT and isObj(rtx) then
+            if okT and type(rtx) == "table" then
                 local vx = tonumber(rtx.x or rtx.X)
                 local vy = tonumber(rtx.y or rtx.Y)
                 if vx and vy then

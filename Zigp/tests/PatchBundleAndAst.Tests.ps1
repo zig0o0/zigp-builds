@@ -71,7 +71,6 @@ Describe "PS1 AST Integrity & M3 Dual-Edition Lua Patch Bundle" {
                         # Required R1-R4 modules must be present in both global and vn
                         $modNames = @($modProps | ForEach-Object { $_.Name })
                         ($modNames -contains "RssSearchHandler.ls") | Should Be $true
-                        ($modNames -contains "UIObjectAllUITroopsManage.ls") | Should Be $true
                         ($modNames -contains "WorldMapHandler.ls") | Should Be $true
 
                         foreach ($mp in $modProps) {
@@ -103,7 +102,6 @@ Describe "PS1 AST Integrity & M3 Dual-Edition Lua Patch Bundle" {
                 $b = Read-PatchBundleForEdition $script:BundleZip $ed
                 $b.UsedManifest | Should Be $true
                 $b.Entries.ContainsKey("RssSearchHandler.ls") | Should Be $true
-                $b.Entries.ContainsKey("UIObjectAllUITroopsManage.ls") | Should Be $true
                 $b.Entries.ContainsKey("WorldMapHandler.ls") | Should Be $true
             }
         }
@@ -325,42 +323,34 @@ with zipfile.ZipFile(bundle_zip) as z:
         decode_ls_header_check(z.read(nm))
 
     for ed in ("global", "vn"):
-        # 1. RssSearchHandler.ls: full structural parse + R1..R4 assertions
+        # 1. RssSearchHandler.ls: full structural parse + R1 built-in troop-adjustment assertions
         rss_protos = parse_full_chunk(z.read(f"{ed}/RssSearchHandler.ls"))
         all_rss_strs = set()
+        all_rss_nums = []
         for p in rss_protos:
             all_rss_strs.update(p["strings"])
+            all_rss_nums.extend(p["numbers"])
 
         for req_s in (
-            "autofarm_alliance.on",
-            "FARM_ALLIANCE",
             "AutoFogFarmStat",
             "GetMyTroops",
-            "GetUnitLoad",
             "_farmSweepBest",
             "^%s*([%w_]+)%s*=%s*(.-)%s*$",
-            "GetResTypeByAllianceMineType",
+            "LoadRaito",
+            "Troops_Load",
+            "GetHeroBuffValue",
+            "GetHeroLeadershipWithVice",
+            "IsGatheringHero",
+            "Tier",
         ):
             assert req_s in all_rss_strs, f"{ed}/RssSearchHandler.ls missing required constant '{req_s}'"
 
-        assert ("AllianceMineListReq" in all_rss_strs or "GetAllianceMineList" in all_rss_strs), \
-            f"{ed}/RssSearchHandler.ls missing alliance mine query constant"
         assert ("GetGatherTileConfig" in all_rss_strs or "GetRssLoadRatio" in all_rss_strs), \
             f"{ed}/RssSearchHandler.ls missing load ratio lookup constant"
+        assert any(abs(n - 1.01) < 1e-6 for n in all_rss_nums), \
+            f"{ed}/RssSearchHandler.ls missing built-in 1.01 load margin multiplier"
 
-        for banned_s in ("parity", "needCost", "netRss", "marchCreditNorm"):
-            assert banned_s not in all_rss_strs, f"{ed}/RssSearchHandler.ls still has legacy balancing constant '{banned_s}'"
-
-        # 2. UIObjectAllUITroopsManage.ls: full structural parse + 484.8 ListBox height fix
-        ui_protos = parse_full_chunk(z.read(f"{ed}/UIObjectAllUITroopsManage.ls"))
-        target_ui_protos = [p for p in ui_protos if "AllUITroopsManage_ListBox" in p["strings"] or "GetDisplayLevel" in p["strings"]]
-        assert len(target_ui_protos) > 0, f"{ed}/UIObjectAllUITroopsManage.ls missing ShowTroopList/AllUITroopsManage_ListBox proto"
-        has_484_8 = any(any(abs(n - 484.8) < 0.05 for n in p["numbers"]) for p in target_ui_protos)
-        has_220_0 = any(any(abs(n - 220.0) < 0.01 for n in p["numbers"]) for p in target_ui_protos)
-        assert has_484_8, f"{ed}/UIObjectAllUITroopsManage.ls missing expanded height 484.8 in ListBox sizing proto"
-        assert not has_220_0, f"{ed}/UIObjectAllUITroopsManage.ls still clamps height to 220.0 in ListBox sizing proto"
-
-        # 3. WorldMapHandler.ls: preserve existing patches
+        # 2. WorldMapHandler.ls: preserve existing patches
         wm_strs = extract_k30_strings(z.read(f"{ed}/WorldMapHandler.ls"))
         assert "isEnableBuildCharAsync" in wm_strs, f"{ed}/WorldMapHandler.ls missing isEnableBuildCharAsync"
         assert "GetMyTroops" in wm_strs, f"{ed}/WorldMapHandler.ls missing GetMyTroops"

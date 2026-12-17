@@ -231,19 +231,20 @@ Describe "R3: Get-OptimalFarmTroopAllocation (Exact Units Matching Node Remain)"
                 @{ UnitId = 401; UnitCount = 5000; UnitLoad = 20; IsSiege = $true }
             )
             $r = Get-OptimalFarmTroopAllocation -NodeRemain 1000 -ResourceType 1 -HeroCap 50000 -OpenSlots 0 -UnitStacks $stacks
-            $r.TotalUnits | Should Be 50
-            $r.EstimatedLoad | Should Be 1000
+            $r.RequiredLoad | Should Be 1010
+            $r.TotalUnits | Should Be 51
+            $r.EstimatedLoad | Should Be 1020
         }
     }
 
     Context "Small node exact allocation & resource load weights" {
-        It "never dispatches full march (HeroCap) on small nodes and matches exact ceil(NodeRemain * loadRatio / unitLoad)" {
+        It "never dispatches full march (HeroCap) on small nodes and matches exact ceil(1.01 * NodeRemain * loadRatio / unitLoad)" {
             $cases = @(
-                @{ Res = 1; Remain = 5000;  LoadRatio = 0;   UnitLoad = 20; ExpectedUnits = 250;  ExpectedReqLoad = 5000 },   # Food 1.0
-                @{ Res = 2; Remain = 5001;  LoadRatio = 0;   UnitLoad = 20; ExpectedUnits = 251;  ExpectedReqLoad = 5001 },   # Wood 1.0 ceil
-                @{ Res = 3; Remain = 10000; LoadRatio = 0;   UnitLoad = 20; ExpectedUnits = 700;  ExpectedReqLoad = 14000 },  # Stone 1.4
-                @{ Res = 4; Remain = 10000; LoadRatio = 0;   UnitLoad = 20; ExpectedUnits = 1000; ExpectedReqLoad = 20000 },  # Gold 2.0
-                @{ Res = "Gold"; Remain = 3000; LoadRatio = 2.0; UnitLoad = 11; ExpectedUnits = 546; ExpectedReqLoad = 6000 } # non-siege ceil(6000/11)=546
+                @{ Res = 1; Remain = 5000;  LoadRatio = 0;   UnitLoad = 20; ExpectedUnits = 253;  ExpectedReqLoad = 5050 },  # Food 1.0
+                @{ Res = 2; Remain = 5001;  LoadRatio = 0;   UnitLoad = 20; ExpectedUnits = 253;  ExpectedReqLoad = 5052 },  # Wood 1.0 ceil
+                @{ Res = 3; Remain = 10000; LoadRatio = 0;   UnitLoad = 20; ExpectedUnits = 707;  ExpectedReqLoad = 14140 }, # Stone 1.4
+                @{ Res = 4; Remain = 10000; LoadRatio = 0;   UnitLoad = 20; ExpectedUnits = 1010; ExpectedReqLoad = 20200 }, # Gold 2.0
+                @{ Res = "Gold"; Remain = 3000; LoadRatio = 2.0; UnitLoad = 11; ExpectedUnits = 551; ExpectedReqLoad = 6060 } # non-siege ceil(6060/11)=551
             )
             foreach ($c in $cases) {
                 $stacks = @(@{ UnitId = 1; UnitCount = 150000; UnitLoad = $c.UnitLoad; IsSiege = ($c.UnitLoad -ge 20) })
@@ -256,34 +257,67 @@ Describe "R3: Get-OptimalFarmTroopAllocation (Exact Units Matching Node Remain)"
         }
 
         It "allocates Siege stacks first before spilling into non-Siege stacks across multi-stack rosters" {
-            # Node needs 5,000 load. Have 150 Siege (load 20 -> 3,000 load) + 10,000 Infantry (load 11).
-            # Remaining load = 2,000 -> ceil(2000 / 11) = 182 Infantry. Total units = 150 + 182 = 332.
+            # Node needs ceil(1.01 * 5000) = 5,050 load. Have 150 Siege (load 20 -> 3,000 load) + 10,000 Infantry (load 11).
+            # Remaining load = 2,050 -> ceil(2050 / 11) = 187 Infantry. Total units = 150 + 187 = 337.
             $stacks = @(
                 @{ UnitId = 101; UnitType = "Infantry"; IsSiege = $false; UnitCount = 10000; UnitLoad = 11 },
                 @{ UnitId = 401; UnitType = "Siege";    IsSiege = $true;  UnitCount = 150;   UnitLoad = 20 }
             )
             $res = Get-OptimalFarmTroopAllocation -NodeRemain 5000 -ResourceType 1 -HeroCap 100000 -OpenSlots 1 -UnitStacks $stacks
-            $res.TotalUnits | Should Be 332
+            $res.TotalUnits | Should Be 337
             @($res.Units).Count | Should Be 2
             $res.Units[0].IsSiege | Should Be $true
             $res.Units[0].UnitCount | Should Be 150
             $res.Units[1].IsSiege | Should Be $false
-            $res.Units[1].UnitCount | Should Be 182
-            ($res.EstimatedLoad -ge 5000) | Should Be $true
+            $res.Units[1].UnitCount | Should Be 187
+            ($res.EstimatedLoad -ge 5050) | Should Be $true
         }
 
-        It "caps allocation cleanly at SlotCap = min(HeroCap, ceil(TotalIdleUnits / OpenSlots)) on large alliance mines" {
-            # 30,000,000 Gold mine (RequiredLoad = 60,000,000), HeroCap = 120,000, TotalIdle = 300,000 across 3 OpenSlots -> SlotCap = 100,000
+        It "caps allocation at HeroCap even when OpenSlots >= 2 (no OpenSlots fair-share division)" {
+            # 30,000,000 Gold mine (RequiredLoad = 60,600,000), HeroCap = 120,000, TotalIdle = 300,000 across 3 OpenSlots -> SlotCap = 120,000
             $stacks = @(
                 @{ UnitId = 401; IsSiege = $true;  UnitCount = 60000;  UnitLoad = 20 },
                 @{ UnitId = 101; IsSiege = $false; UnitCount = 240000; UnitLoad = 11 }
             )
             $res = Get-OptimalFarmTroopAllocation -NodeRemain 30000000 -ResourceType 4 -HeroCap 120000 -OpenSlots 3 -UnitStacks $stacks
-            $res.SlotCap | Should Be 100000
-            $res.TotalUnits | Should Be 100000
+            $res.SlotCap | Should Be 120000
+            $res.TotalUnits | Should Be 120000
             ($res.TotalUnits -le $res.SlotCap) | Should Be $true
             $res.Units[0].UnitCount | Should Be 60000
-            $res.Units[1].UnitCount | Should Be 40000
+            $res.Units[1].UnitCount | Should Be 60000
+        }
+
+        It "sorts Siege-first then Tier ascending (T1 Siege before T2 Siege before T1 Infantry)" {
+            # Input intentionally unordered: T2 Inf, T2 Siege, T1 Inf, T1 Siege
+            # NodeRemain = 6000, Food (1.0) -> RequiredLoad = ceil(1.01 * 6000) = 6060
+            # T1 Siege (100 * 20 = 2000) -> T2 Siege (100 * 22 = 2200) -> rem 1860 -> ceil(1860 / 11) = 170 T1 Inf
+            $stacks = @(
+                @{ UnitId = 102; UnitType = "Infantry"; IsSiege = $false; Tier = 2; UnitCount = 5000; UnitLoad = 12 },
+                @{ UnitId = 402; UnitType = "Siege";    IsSiege = $true;  Tier = 2; UnitCount = 100;  UnitLoad = 22 },
+                @{ UnitId = 101; UnitType = "Infantry"; IsSiege = $false; Tier = 1; UnitCount = 5000; UnitLoad = 11 },
+                @{ UnitId = 401; UnitType = "Siege";    IsSiege = $true;  Tier = 1; UnitCount = 100;  UnitLoad = 20 }
+            )
+            $res = Get-OptimalFarmTroopAllocation -NodeRemain 6000 -ResourceType 1 -HeroCap 80000 -OpenSlots 1 -UnitStacks $stacks
+            @($res.Units).Count | Should Be 3
+            [int]$res.Units[0].UnitId | Should Be 401
+            [int]$res.Units[0].UnitCount | Should Be 100
+            [int]$res.Units[1].UnitId | Should Be 402
+            [int]$res.Units[1].UnitCount | Should Be 100
+            [int]$res.Units[2].UnitId | Should Be 101
+            [int]$res.Units[2].UnitCount | Should Be 170
+            $res.TotalUnits | Should Be 370
+        }
+
+        It "applies LoadBuff > 0 as (1 + LoadBuff) multiplier reducing required unit count" {
+            # NodeRemain = 10000, Gold (LoadRatio=2.0) -> RequiredLoad = ceil(1.01 * 10000 * 2.0) = 20200
+            # T1 Siege base UnitLoad = 20, LoadBuff = 0.5 -> effLoad = 20 * 1.5 = 30 -> ceil(20200 / 30) = 674
+            $stacks = @(
+                @{ UnitId = 401; UnitType = "Siege"; IsSiege = $true; Tier = 1; UnitCount = 50000; UnitLoad = 20 }
+            )
+            $res = Get-OptimalFarmTroopAllocation -NodeRemain 10000 -ResourceType 4 -HeroCap 80000 -OpenSlots 2 -UnitStacks $stacks -LoadRatio 2.0 -LoadBuff 0.5
+            $res.RequiredLoad | Should Be 20200
+            $res.TotalUnits | Should Be 674
+            ($res.EstimatedLoad -ge 20200) | Should Be $true
         }
     }
 }

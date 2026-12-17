@@ -1933,7 +1933,7 @@ function Invoke-AllianceBuildDialogSave([hashtable]$ctx) {
             Format-AllianceBuildConfigSummaryText $sumScope
         } else { "" }
         $scopeLbl = if ($scope -eq "ALL") { U "T\u1ea5t c\u1ea3 Box" } else { $scope }
-        Write-AppLog "XAY_LM" ((U "\u0110\u00e3 l\u01b0u c\u00e0i \u0111\u1eb7t [X\u00e2y Li\u00ean Minh] (") + $scopeLbl + "): " + $sumTxt)
+        Write-AppLog "XAY_LM" ((U "\u0110\u00e3 l\u01b0u c\u00e0i \u0111\u1eb7t [<X\u00e2y Li\u00ean Minh>] (") + $scopeLbl + "): " + $sumTxt)
     }
     $ctx.Dialog.DialogResult = [System.Windows.Forms.DialogResult]::OK
     $ctx.Dialog.Close()
@@ -1950,10 +1950,10 @@ function Show-AllianceBuildConfigDialog {
     }
 
     $dlg = New-Object System.Windows.Forms.Form
-    Initialize-ModernDialog $dlg (U "C\u1ea5u h\u00ecnh - X\u00e2y Li\u00ean Minh") 520 536
+    Initialize-ModernDialog $dlg (U "C\u1ea5u h\u00ecnh - <X\u00e2y Li\u00ean Minh>") 520 536
 
     $banner = New-FeatureBanner $dlg 16 10 488 "" `
-        (U "C\u1ea5u h\u00ecnh - X\u00e2y Li\u00ean Minh") `
+        (U "C\u1ea5u h\u00ecnh - <X\u00e2y Li\u00ean Minh>") `
         (U "\u0110i\u1ec1u qu\u00e2n x\u00e2y d\u1ef1ng c\u00f4ng tr\u00ecnh Li\u00ean Minh & Auto X\u00e2y B\u00e3i Li\u00ean Minh ng\u1ea7m 100% (0 Gem)") `
         "alliance" $null $chkAutoAllianceBuild
 

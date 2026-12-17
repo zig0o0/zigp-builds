@@ -538,11 +538,9 @@ class BootOptimizationLuaTests(unittest.TestCase):
 
         for ed in ("global", "vn"):
             ed_ls = [n for n in self.bundle_names if n.startswith(f"{ed}/") and n.endswith(".ls")]
-            self.assertEqual(len(ed_ls), 29, f"Expected 29 {ed}/*.ls modules, got {len(ed_ls)}")
-            self.assertEqual(len(editions[ed].get("modules", {})), 29)
+            self.assertEqual(len(ed_ls), 26, f"Expected 26 {ed}/*.ls modules, got {len(ed_ls)}")
+            self.assertEqual(len(editions[ed].get("modules", {})), 26)
             self.assertIn(f"{ed}/AllianceBuildHandler.ls", ed_ls)
-            self.assertIn(f"{ed}/UIDataWorldMapMgr.ls", ed_ls)
-            self.assertIn(f"{ed}/UIObjectAllUITroopsManage.ls", ed_ls)
             self.assertTrue(editions[ed].get("source_md5s"))
 
     def test_02_all_modules_loadbuffer_both_editions(self):
@@ -554,7 +552,7 @@ class BootOptimizationLuaTests(unittest.TestCase):
                     ed_entries = sorted(
                         n for n in self.bundle_names if n.startswith(f"{ed}/") and n.endswith(".ls")
                     )
-                    self.assertEqual(len(ed_entries), 29)
+                    self.assertEqual(len(ed_entries), 26)
                     for arc_name in ed_entries:
                         mod_name = os.path.basename(arc_name)
                         dec = core_codec.crypt_ls(zf.read(arc_name), mod_name, encrypt=False)

@@ -164,7 +164,7 @@ def build_net_and_world_patches(raw_net, raw_fog, raw_wmh, raw_wm, raw_rss):
         OPNAMES[wmh_p47['code'][26] & 0x3F] == 'JMP' and
         OPNAMES[wmh_p47['code'][27] & 0x3F] == 'NEWTABLE'):
         wmh_p47['code'][25] = AsBx('JMP', 0, 1)  # 25 + 1 + 1 = 27 -> always initialize char_list table!
-    for section_key in ('Castles', 'Squares', 'Rss', 'Caves', 'Villages'):
+    for section_key in ('Castles', 'Squares', 'Caves', 'Villages'):
         sec_pcs = [
             pc for pc, ins in enumerate(wmh_p47['code'])
             if OPNAMES[ins & 0x3F] == 'GETTABLE'
@@ -175,27 +175,13 @@ def build_net_and_world_patches(raw_net, raw_fog, raw_wmh, raw_wm, raw_rss):
         assert sec_pcs, f"Missing {section_key} in WMH HandleWorldMapNtf"
         assert _force_sync_build_branch(wmh_p47, sec_pcs[0], sec_pcs[0] + 40) >= 1, f"Missing async branch after {section_key}"
 
-    # 3. HandleSquareUpdateNtf, HandleSquareMoveNtf, HandleRssUpdateNtf, HandleCaveUpdateNtf & HandleCastleUpdateNtf
+    # 3. HandleSquareUpdateNtf, HandleCaveUpdateNtf & HandleCastleUpdateNtf
     wmh_square_ntf = find_proto(
         wmh_top,
         required_strs=('Square', 'HandleSquareUpdateNtf_BuildCharCB'),
         label='WorldMapHandler:HandleSquareUpdateNtf',
     )
     assert _force_sync_build_branch(wmh_square_ntf) == 1, "Unexpected WMH SquareUpdateNtf"
-
-    wmh_square_move_ntf = find_proto(
-        wmh_top,
-        required_strs=('Square', 'HandleSquareMoveNtf_BuildCharCB', 'isEnableBuildCharAsync'),
-        label='WorldMapHandler:HandleSquareMoveNtf',
-    )
-    assert _force_sync_build_branch(wmh_square_move_ntf) == 1, "Unexpected WMH SquareMoveNtf"
-
-    wmh_rss_ntf = find_proto(
-        wmh_top,
-        required_strs=('Rss', 'HandleSimpleRssUpdateNtf', 'isEnableBuildCharAsync'),
-        label='WorldMapHandler:HandleRssUpdateNtf',
-    )
-    assert _force_sync_build_branch(wmh_rss_ntf) == 1, "Unexpected WMH RssUpdateNtf"
 
     wmh_cave_ntf = find_proto(
         wmh_top,
@@ -289,12 +275,13 @@ def build_net_and_world_patches(raw_net, raw_fog, raw_wmh, raw_wm, raw_rss):
     # B3. Patch RssSearchHandler.ls (Balanced Multi-Resource Auto-Farm Engine)
     #     - Dynamically balances Food / Wood / Stone / Gold by live city stockpile,
     #       active in-flight gathering marches, and AutoBuild NO_RSS deficits!
-    #     - Fairly splits idle troops across multiple open march slots when troop
-    #       count is smaller than total march capacity so 1 march never hogs all troops.
+    #     - Uses RoK's built-in resource-gathering troop adjustment (1.01 * remain *
+    #       loadRatio, Siege-first + Tier ascending, uData.Load & load buffs).
     #     - Auto-collects finished Academy research & auto-unlocks Quarrying (#101)
     #       and Metallurgy (#107) when Stone/Gold farming is enabled.
-    #     - Searches from highest unlocked node level (Lv 6..1), prefers Gathering
-    #       Commanders & Siege load capacity, and de-conflicts occupied/failed nodes.
+    #     - Searches from nearest unlocked node level (Lv 1..maxLv), prefers
+    #       Gathering Commanders, syncs out-of-view nodes via UpdateViewReq, and
+    #       de-conflicts occupied/contested/failed nodes.
     # =========================================================================
     rss_dec = crypt_ls(raw_rss, 'RssSearchHandler.ls', encrypt=False)
     rss_r = Reader(rss_dec)
@@ -416,6 +403,112 @@ def build_net_and_world_patches(raw_net, raw_fog, raw_wmh, raw_wm, raw_rss):
     # --- 3. Compile Balanced Auto-Farm Methods on RssSearchHandler ---
     rss_src = rss_top['protos'][-1]['src']
 
+    p_rss_isocc = compile_lua_proto(r"""
+return function(self, nodeObj)
+    if type(nodeObj) ~= "table" then
+        return false
+    end
+    if (tonumber(nodeObj.playerId) or 0) > 0 then
+        return true
+    end
+    if (tonumber(nodeObj.troopCount) or 0) > 0 then
+        return true
+    end
+    local occRssType = (AsBattleFieldData and AsBattleFieldData.SightType and AsBattleFieldData.SightType.OccupiedRss) or nil
+    if occRssType ~= nil and nodeObj.sightType == occRssType then
+        return true
+    end
+    if type(nodeObj.rss) == "table" then
+        local r = nodeObj.rss
+        if (tonumber(r.playerId) or 0) > 0 then
+            return true
+        end
+        if (tonumber(r.troopId) or 0) > 0 then
+            return true
+        end
+        if type(r.rss_troops) == "table" and next(r.rss_troops) ~= nil then
+            return true
+        end
+        if type(r.player_name) == "string" and r.player_name ~= "" then
+            return true
+        end
+        if r.isFighting == true then
+            return true
+        end
+        if (tonumber(r.speed) or 0) > 0 then
+            return true
+        end
+        if (tonumber(r.end_time) or 0) > 0 then
+            return true
+        end
+        if type(r.captain) == "table" and next(r.captain) ~= nil then
+            return true
+        end
+    end
+    return false
+end
+""", '@RSH_IsAutoFarmNodeOccupied.lua')
+    p_rss_isocc['src'] = rss_src
+
+    p_rss_contested = compile_lua_proto(r"""
+return function(self)
+    local contestedCids = {}
+    local contestedDests = {}
+    local allChars = (WorldMapHandler and WorldMapHandler.GetAllChar and WorldMapHandler:GetAllChar())
+        or (WorldMapData and WorldMapData.chars)
+        or nil
+    if type(allChars) ~= "table" then
+        return contestedCids, contestedDests
+    end
+
+    local sqType = message_pb and message_pb.Square or nil
+    local moveVal = (WorldMapHandler and WorldMapHandler.MoveState and WorldMapHandler.MoveState.Move) or 1
+    local idleVal = (WorldMapHandler and WorldMapHandler.MoveState and WorldMapHandler.MoveState.Idle) or 0
+
+    for _, ch in pairs(allChars) do
+        if type(ch) == "table" then
+            local isSquare = false
+            if ch.charType ~= nil and sqType ~= nil then
+                isSquare = (ch.charType == sqType)
+            elseif ch.charType == nil then
+                isSquare = (type(ch.troop) == "table")
+            end
+            if isSquare then
+                local mtCid = (type(ch.moveTarget) == "table") and tonumber(ch.moveTarget.charId) or nil
+                if mtCid and mtCid > 0 then
+                    contestedCids[tostring(mtCid)] = true
+                end
+                local tId = tonumber(ch.targetId)
+                if tId and tId > 0 then
+                    contestedCids[tostring(tId)] = true
+                end
+                local isIdle = (ch.moveState ~= nil and ch.moveState == idleVal)
+                local isMoving = (ch.moveState ~= nil and ch.moveState == moveVal) or ((tonumber(ch.moveId) or 0) > 0)
+                if (not isIdle) and type(ch.path) == "table" and #ch.path > 0 then
+                    local dst = ch.path[#ch.path]
+                    if type(dst) == "table" then
+                        local dpx = tonumber(dst.x or dst.X or dst[1])
+                        local dpy = tonumber(dst.y or dst.Y or dst[2])
+                        if dpx and dpy then
+                            contestedDests[#contestedDests + 1] = { x = dpx, y = dpy }
+                        end
+                    end
+                elseif (not isMoving) and type(ch.pos) == "table" then
+                    local spx = tonumber(ch.pos.x or ch.pos.X or ch.pos[1])
+                    local spy = tonumber(ch.pos.y or ch.pos.Y or ch.pos[2])
+                    if spx and spy then
+                        contestedDests[#contestedDests + 1] = { x = spx, y = spy }
+                    end
+                end
+            end
+        end
+    end
+
+    return contestedCids, contestedDests
+end
+""", '@RSH_GetContestedFarmTargets.lua')
+    p_rss_contested['src'] = rss_src
+
     p_rss_isgath = compile_lua_proto(r"""
 return function(self, hid)
     if hid == nil then
@@ -452,8 +545,7 @@ return function(self, hid)
 
     if HeroHandler and HeroHandler.GetHeroConfig then
         local okC, cfg = pcall(HeroHandler.GetHeroConfig, HeroHandler, hid)
-        local tCfg = type(cfg)
-        if okC and (tCfg == "table" or tCfg == "userdata") then
+        if okC and type(cfg) == "table" then
             if type(cfg.Tag) == "string" and cfg.Tag ~= "" then
                 for tok in string.gmatch(cfg.Tag, "[^,]+") do
                     if tonumber(tok) == 9 then
@@ -501,32 +593,16 @@ return function(self, code)
             if type(self._farmResCount) ~= "table" then self._farmResCount = {} end
             self._farmResCount[rIdx] = (tonumber(self._farmResCount[rIdx]) or 0) + 1
         end
-        self._lastPendingHeroId = nil
-        self._lastPendingCharId = nil
-        self._lastPendingResIdx = nil
-        self.autoFarmWaitMs = 50
-        self.autoFarmTick = 0
-        local wantBurst = (self._farmCanAckBurst == true)
-        self._farmCanAckBurst = false
-        if wantBurst and (not self._farmDispatching) and (not self._farmInAckChain) and self.AutoFarmTick then
-            self._farmInAckChain = true
-            pcall(self.AutoFarmTick, self)
-            self._farmInAckChain = false
-        end
-        return
+        self.autoFarmWaitMs = 600
     else
         -- Code 164 = march queue full (not a bad node); other errors = node occupied/invalid -> blacklist node 5 min
-        if numCode ~= 164 and self._lastPendingCharId then
-            local badCid = tostring(self._lastPendingCharId)
-            if type(self._farmBadNodes) ~= "table" then self._farmBadNodes = {} end
-            self._farmBadNodes[badCid] = nowMs + 300000
-            if type(self._farmClaimedNodes) == "table" then
-                self._farmClaimedNodes[badCid] = nil
-                if self.SyncAutoFarmClaimsFile then
-                    local cDirAck = (eng and eng.GetCachePath and eng.GetCachePath()) or nil
-                    pcall(self.SyncAutoFarmClaimsFile, self, cDirAck, nowMs)
-                end
+        if numCode == 164 then
+            if self._lastPendingCharId and type(self._farmRecentDispatches) == "table" then
+                self._farmRecentDispatches[tostring(self._lastPendingCharId)] = nil
             end
+        elseif self._lastPendingCharId then
+            if type(self._farmBadNodes) ~= "table" then self._farmBadNodes = {} end
+            self._farmBadNodes[tostring(self._lastPendingCharId)] = nowMs + 300000
         end
         if self._lastPendingHeroId and type(self._farmMarchByHero) == "table" then
             self._farmMarchByHero[self._lastPendingHeroId] = nil
@@ -537,8 +613,7 @@ return function(self, code)
         self._farmCurLv = 0
         self._farmSweepLv = 0
         self._farmOrderIdx = 1
-        self._farmCanAckBurst = false
-        self.autoFarmWaitMs = (numCode == 164) and 5000 or 150
+        self.autoFarmWaitMs = (numCode == 164) and 5000 or 600
     end
 
     self._lastPendingHeroId = nil
@@ -561,21 +636,9 @@ return function(self)
         return
     end
 
-    local fastWake = false
-    local cDirFast = (eng and eng.GetCachePath and eng.GetCachePath()) or nil
-    if cDirFast and Utils and Utils.FileExists then
-        local onNow = (Utils:FileExists(cDirFast .. "autofarm.on") == true)
-        if onNow and (not self._farmLastOnSeen) then
-            fastWake = true
-            self._farmLastOnSeen = true
-        elseif not onNow then
-            self._farmLastOnSeen = false
-        end
-    end
-
     local waitMs = tonumber(self.autoFarmWaitMs) or 2500
     local prevTick = tonumber(self.autoFarmTick) or 0
-    if (not fastWake) and prevTick > 0 and nowMs >= prevTick and (nowMs - prevTick) < waitMs then
+    if prevTick > 0 and nowMs >= prevTick and (nowMs - prevTick) < waitMs then
         return
     end
     self.autoFarmTick = nowMs
@@ -589,49 +652,42 @@ return function(self)
     if not cityChar then
         if CityBuildHandler and WorldMgr and WorldMgr.UpdateViewReq then
             local mp = (CityBuildHandler.GetMyCityPos and CityBuildHandler:GetMyCityPos()) or nil
-            if mp == nil and CityBuildHandler.GetMyCity then
+            if type(mp) ~= "table" and CityBuildHandler.GetMyCity then
                 local mc = CityBuildHandler:GetMyCity()
                 mp = type(mc) == "table" and mc.pos or nil
             end
-            local mpx, mpy = nil, nil
-            if type(mp) == "table" then
-                mpx = tonumber(mp.x or mp.X)
-                mpy = tonumber(mp.y or mp.Y)
-            elseif type(mp) == "userdata" then
-                mpx = tonumber(mp.x)
-                mpy = tonumber(mp.y)
-            end
-            if mpx and mpy then
+            if type(mp) == "table" and mp.x and mp.y then
                 local lSync = tonumber(self._lastCityViewSyncMs) or 0
                 if lSync <= 0 or nowMs < lSync or (nowMs - lSync) >= 5000 then
                     self._lastCityViewSyncMs = nowMs
-                    WorldMgr:UpdateViewReq(mpx, mpy, 1, true)
-                    self.autoFarmWaitMs = 400
+                    WorldMgr:UpdateViewReq(mp.x, mp.y, 1, true)
                 end
             end
-        end
-        if fastWake then
-            self.autoFarmWaitMs = 400
         end
         return
     end
 
     if type(self._farmMarchByHero) ~= "table" then self._farmMarchByHero = {} end
     if type(self._farmBadNodes) ~= "table" then self._farmBadNodes = {} end
-    if type(self._farmClaimedNodes) ~= "table" then self._farmClaimedNodes = {} end
+    if type(self._farmRecentDispatches) ~= "table" then self._farmRecentDispatches = {} end
     if type(self._resExhaustUntil) ~= "table" then self._resExhaustUntil = {} end
     if type(self._farmResCount) ~= "table" then self._farmResCount = {} end
 
-    -- Prune expired blacklisted and claimed nodes
+    -- Prune expired blacklisted nodes & recent-dispatch cooldowns
     for nk, expMs in pairs(self._farmBadNodes) do
         if (tonumber(expMs) or 0) <= nowMs then
             self._farmBadNodes[nk] = nil
         end
     end
-    for ck, cv in pairs(self._farmClaimedNodes) do
-        local expMs = (type(cv) == "table" and tonumber(cv.expMs)) or tonumber(cv) or 0
-        if expMs <= nowMs then
-            self._farmClaimedNodes[ck] = nil
+    for nk, expMs in pairs(self._farmRecentDispatches) do
+        if (tonumber(expMs) or 0) <= nowMs then
+            self._farmRecentDispatches[nk] = nil
+        end
+    end
+    if type(self._farmPendingDispatch) == "table" then
+        local pTs = tonumber(self._farmPendingDispatch.ts) or 0
+        if pTs > 0 and nowMs >= pTs and (nowMs - pTs) > 15000 then
+            self._farmPendingDispatch = nil
         end
     end
 
@@ -649,12 +705,11 @@ return function(self)
     }
 
     -- 1. Count ALL active marches (both marching Square AND stationed inside Rss/Alliance nodes!)
-    -- R2: collect ALL active primary hero IDs (unlimited, never capped at 3) for AutoFogFarmStat field "3"
     local activeMarches = 0
+    local activeByRes   = { [1] = 0, [2] = 0, [3] = 0, [4] = 0 }
+    local inFlightRss   = { [1] = 0, [2] = 0, [3] = 0, [4] = 0 }
     local busyCharIds   = {}
     local activeHeroSet = {}
-    local activeHeroList = {}
-    local activeHeroAdded = {}
 
     local myTroops = WorldMapHandler.GetMyTroops and WorldMapHandler:GetMyTroops()
     if type(myTroops) == "table" then
@@ -681,11 +736,6 @@ return function(self)
                     activeMarches = activeMarches + 1
                     if hId then
                         activeHeroSet[hId] = true
-                        local hNum = tonumber(hId)
-                        if hNum and hNum > 0 and not activeHeroAdded[hNum] then
-                            activeHeroAdded[hNum] = true
-                            activeHeroList[#activeHeroList + 1] = tostring(math.floor(hNum))
-                        end
                     end
                     local rec = hId and self._farmMarchByHero[hId] or nil
                     local tgtCid = (type(v.target) == "table" and v.target.charId) or nil
@@ -699,6 +749,31 @@ return function(self)
                     if tCharId then
                         busyCharIds[tostring(tCharId)] = true
                     end
+
+                    local rawRt = tonumber(v.resType)
+                        or (type(v.target) == "table" and tonumber(v.target.resType))
+                        or (type(v.carrier) == "table" and tonumber(v.carrier.resType))
+                        or nil
+                    local rIdx = (rawRt and constToIdx[rawRt]) or (type(rec) == "table" and tonumber(rec.resType)) or nil
+                    if (not rIdx or rIdx < 1 or rIdx > 4) and tCharId then
+                        local tObj = WorldMapHandler:GetChar(tCharId)
+                        if type(tObj) == "table" then
+                            local rt = (type(tObj.rss) == "table" and tonumber(tObj.rss.type))
+                                or (type(tObj.RssInfo) == "table" and tonumber(tObj.RssInfo.Type))
+                                or nil
+                            if rt and constToIdx[rt] then
+                                rIdx = constToIdx[rt]
+                            end
+                        end
+                    end
+                    if rIdx and rIdx >= 1 and rIdx <= 4 then
+                        activeByRes[rIdx] = (activeByRes[rIdx] or 0) + 1
+                        local estL = tonumber(v.load)
+                            or (type(rec) == "table" and tonumber(rec.estLoad))
+                            or 100000
+                        if estL <= 0 then estL = 100000 end
+                        inFlightRss[rIdx] = (inFlightRss[rIdx] or 0) + estL
+                    end
                 end
             end
         end
@@ -708,33 +783,20 @@ return function(self)
         activeMarches = srvTroopCnt
     end
 
-    -- Clean up returned heroes from _farmMarchByHero & mark all active/in-flight farm targets busy
+    -- Clean up returned heroes from _farmMarchByHero
     for hk, hv in pairs(self._farmMarchByHero) do
         if not activeHeroSet[hk] then
             local age = nowMs - (type(hv) == "table" and tonumber(hv.ts) or 0)
             if age > 8000 then
                 self._farmMarchByHero[hk] = nil
-            else
-                if type(hv) == "table" and hv.charId ~= nil then
-                    busyCharIds[tostring(hv.charId)] = true
-                end
-                -- Recently dispatched (<3s) march not yet reflected in GetMyTroops(): reserve its hero & slot so burst dispatch never double-uses the same hero
-                if age >= 0 and age < 3000 then
-                    activeHeroSet[hk] = true
-                    activeMarches = activeMarches + 1
-                end
+            elseif type(hv) == "table" and hv.charId ~= nil then
+                busyCharIds[tostring(hv.charId)] = true
             end
-        elseif type(hv) == "table" and hv.charId ~= nil then
-            busyCharIds[tostring(hv.charId)] = true
         end
     end
-    if self._lastPendingCharId ~= nil and (nowMs - (tonumber(self._lastPendingTs) or 0)) < 20000 then
-        busyCharIds[tostring(self._lastPendingCharId)] = true
-    end
-    for ck, cv in pairs(self._farmClaimedNodes) do
-        local expMs = (type(cv) == "table" and tonumber(cv.expMs)) or tonumber(cv) or 0
-        if expMs > nowMs then
-            busyCharIds[ck] = true
+    for nk, expMs in pairs(self._farmRecentDispatches) do
+        if (tonumber(expMs) or 0) > nowMs then
+            busyCharIds[nk] = true
         end
     end
 
@@ -830,12 +892,11 @@ return function(self)
     end
 
     if GameServerLog then
-        local activeHeroCsv = (#activeHeroList > 0) and table.concat(activeHeroList, ",") or ""
         GameServerLog(
             "AutoFogFarmStat",
             tostring(activeMarches) .. "/" .. tostring(maxMarches),
             tostring(#idleGathHeroes) .. "|" .. tostring(math.floor(totalIdleUnits)),
-            activeHeroCsv
+            tostring(mainHeroId or 0)
         )
         local pwr  = (UserHandler and UserHandler.GetPower and UserHandler:GetPower()) or 0
         local chLv = (UserHandler and UserHandler.GetCenterLevel and UserHandler:GetCenterLevel()) or 0
@@ -855,41 +916,17 @@ return function(self)
         )
     end
 
-    -- 5. Check autofarm.on & order/restore yield gate (AFTER emitting AutoFogFarmStat & AutoFogRss)
+    -- 5. Check autofarm.on & enabled resource flags
     local cacheDir = (eng and eng.GetCachePath and eng.GetCachePath()) or nil
-    local orderBusy = false
-    if CarriageHandler and type(CarriageHandler._aoPendingFarmRestore) == "table" and #CarriageHandler._aoPendingFarmRestore > 0 then
-        orderBusy = true
-    elseif cacheDir and Utils and Utils.FileExists then
-        if Utils:FileExists(cacheDir .. "autoorder.on") or Utils:FileExists(cacheDir .. "autoorder_farm_resume.txt") then
-            orderBusy = true
-        end
-    end
-    local farmFileOn = (cacheDir and Utils and Utils.FileExists and (Utils:FileExists(cacheDir .. "autofarm.on") == true)) or false
-    if not farmFileOn then
-        self._farmLastOnSeen = false
-    else
-        self._farmLastOnSeen = true
-    end
-    if orderBusy or not farmFileOn then
-        self._farmWasEnabled = false
-        self._farmStartReadyAtMs = 0
+    if not cacheDir or not Utils or not Utils.FileExists or not Utils:FileExists(cacheDir .. "autofarm.on") then
         self._farmSweepActive = false
         self._farmSteppingActive = false
         self._farmSweepBest = nil
-        self._farmPendingVerify = nil
+        self._farmPendingDispatch = nil
         self._farmCurLv = 0
         self._farmSweepLv = 0
         self._farmOrderIdx = 1
         return
-    end
-
-    -- Mid-march collision guard + keep autofarm_claims.txt synced for sibling boxes
-    if self.CheckMidMarchFarmCollisions then
-        pcall(self.CheckMidMarchFarmCollisions, self, nowMs)
-    end
-    if self.SyncAutoFarmClaimsFile then
-        pcall(self.SyncAutoFarmClaimsFile, self, cacheDir, nowMs)
     end
 
     if TutorialMgr and TutorialMgr.IsInFTE and TutorialMgr:IsInFTE() then
@@ -906,9 +943,7 @@ return function(self)
         self._farmSweepActive = false
         self._farmSteppingActive = false
         self._farmSweepBest = nil
-        if fastWake then
-            self.autoFarmWaitMs = 200
-        end
+        self._farmPendingDispatch = nil
         return
     end
 
@@ -959,8 +994,8 @@ return function(self)
         local lastSync = tonumber(self._lastTerrSyncMs) or 0
         if (lastSync <= 0 or nowMs < lastSync or (nowMs - lastSync) >= 12000) and WorldMgr and WorldMgr.UpdateViewReq then
             local cPos = cityChar.pos
-            if (type(cPos) == "table" or type(cPos) == "userdata") and tonumber(cPos.x) and tonumber(cPos.y) then
-                WorldMgr:UpdateViewReq(tonumber(cPos.x), tonumber(cPos.y), 1, true)
+            if type(cPos) == "table" and cPos.x and cPos.y then
+                WorldMgr:UpdateViewReq(cPos.x, cPos.y, 1, true)
                 self._lastTerrSyncMs = nowMs
             end
         end
@@ -997,365 +1032,34 @@ return function(self)
         self._farmSweepActive = false
         self._farmSteppingActive = false
         self._farmSweepBest = nil
-        self._farmPendingVerify = nil
+        self._farmPendingDispatch = nil
         self._farmCurLv = 0
         self._farmSweepLv = 0
         self._farmOrderIdx = 1
         return
     end
     if NetMessageMgr and api_module then
-        local dispBusy = (not self._farmInAckChain)
-            and api_module.ApiDispatchTroopReq
-            and NetMessageMgr:HasRequest(api_module.ApiDispatchTroopReq)
         if (api_module.ApiSearchRssReq and NetMessageMgr:HasRequest(api_module.ApiSearchRssReq))
             or (api_module.ApiSearchNPCReq and NetMessageMgr:HasRequest(api_module.ApiSearchNPCReq))
-            or dispBusy then
-            self.autoFarmWaitMs = 100
+            or (api_module.ApiDispatchTroopReq and NetMessageMgr:HasRequest(api_module.ApiDispatchTroopReq)) then
             return
         end
     end
 
-    -- 8b. R1 + R3 helpers
-    local function calcFarmUnitsAndLoad(heroCap, openSlots, resType, rIdx, lvNum, nodeRem, isAllyMine)
-        if self.CalcAutoFarmUnits then
-            return self:CalcAutoFarmUnits(mainHeroId, heroCap, openSlots, resType, rIdx, lvNum, nodeRem, nil, isAllyMine)
-        end
-        return nil, 0, 0
-    end
-
-    -- Child 0.23.2: read autofarm_cfg.txt
-    local function readAutoFarmCfg(cDir)
-        local out = { MAX_KM = 50, MIN_RSS = 100, FARM_ALLIANCE = nil, FARM_STAGGER_MS = 0, BOX_COUNT = 1 }
-        if cDir and cDir ~= "" and io and io.open then
-            local f = io.open(cDir .. "autofarm_cfg.txt", "r")
-            if f then
-                for line in f:lines() do
-                    local k, v = string.match(line, "^%s*([%w_]+)%s*=%s*(.-)%s*$")
-                    if k == "MAX_KM" then
-                        out.MAX_KM = tonumber(v) or 50
-                    elseif k == "MIN_RSS" then
-                        out.MIN_RSS = tonumber(v) or 100
-                    elseif k == "FARM_ALLIANCE" then
-                        out.FARM_ALLIANCE = tonumber(v)
-                    elseif k == "FARM_STAGGER_MS" then
-                        out.FARM_STAGGER_MS = tonumber(v) or 0
-                    elseif k == "BOX_COUNT" then
-                        out.BOX_COUNT = math.max(1, math.floor(tonumber(v) or 1))
-                    end
-                end
-                f:close()
-            end
-        end
-        return out
-    end
-
-    -- Child 0.23.3: check if API request is free
-    local function canSendApiReq(apiId)
-        if not apiId or not NetMessageMgr or not NetMessageMgr.HasRequest then return true end
-        return not NetMessageMgr:HasRequest(apiId)
-    end
-
-    -- Child 0.23.4: R1 Alliance Resource Center (Mine) priority selector & dispatcher
-    local function tryDispatchAllianceMine(cxVal, cyVal, openSlotsVal)
-        if not AllianceBuildHandler or not AllianceBuildHandler.GetAllianceMineList then
-            return false
-        end
-        local myAid = (UserHandler and UserHandler.GetAllianceId and tonumber((UserHandler:GetAllianceId()))) or 0
-        if myAid <= 0 then
-            return false
-        end
-        local maxDistKm = 50
-        local minRemain = 100
-        local farmAllyCfg = nil
-        if cacheDir ~= "" and io and io.open then
-            local fCfg = io.open(cacheDir .. "autofarm_cfg.txt", "r")
-            if fCfg then
-                for line in fCfg:lines() do
-                    local k, v = string.match(line, "^%s*([%w_]+)%s*=%s*(.-)%s*$")
-                    if k == "MAX_KM" then
-                        maxDistKm = tonumber(v) or 50
-                    elseif k == "MIN_RSS" then
-                        minRemain = tonumber(v) or 100
-                    elseif k == "FARM_ALLIANCE" then
-                        farmAllyCfg = tonumber(v)
-                    end
-                end
-                fCfg:close()
-            end
-        end
-        local wantAlly = (Utils:FileExists(cacheDir .. "autofarm_alliance.on") == true)
-        if farmAllyCfg ~= nil then
-            wantAlly = (farmAllyCfg == 1)
-        end
-        if not wantAlly then
-            return false
-        end
-
-        local mineList = AllianceBuildHandler:GetAllianceMineList()
-        if type(mineList) ~= "table" then mineList = {} end
-        local lastSync = tonumber(self._farmLastAllyMineSyncMs) or 0
-        local syncGap = (#mineList == 0) and 15000 or 30000
-        if (lastSync <= 0 or nowMs < lastSync or (nowMs - lastSync) >= syncGap)
-            and AllianceBuildHandler.AllianceMineListReq
-            and canSendApiReq(api_module and api_module.ApiAsMineListReq) then
-            self._farmLastAllyMineSyncMs = nowMs
-            pcall(AllianceBuildHandler.AllianceMineListReq, AllianceBuildHandler)
-        end
-        if #mineList == 0 or not cxVal or not cyVal then
-            return false
-        end
-
-        local destroyedState = message_pb and message_pb.Destroyed or nil
-        local abClaimCid = (AllianceBuildHandler._abPendingCharId ~= nil) and tostring(AllianceBuildHandler._abPendingCharId) or nil
-        local bestMine = nil
-        for i = 1, #mineList do
-            local b = mineList[i]
-            if type(b) == "table" and b.charId ~= nil then
-                local cidStr = tostring(b.charId)
-                local pass = (not busyCharIds[cidStr])
-                    and ((tonumber(self._farmBadNodes[cidStr]) or 0) <= nowMs)
-                    and (abClaimCid == nil or cidStr ~= abClaimCid)
-                if pass and (b.destroyed == true or (destroyedState ~= nil and b.state == destroyedState)) then
-                    pass = false
-                end
-                if pass and (b.state == "Destroyed" or b.durabilityState == "Destroyed") then
-                    pass = false
-                end
-                if pass and (b.allianceId ~= nil or b.AllianceId ~= nil) then
-                    local bAid = tonumber(b.allianceId or b.AllianceId) or 0
-                    if bAid > 0 and bAid ~= myAid then
-                        pass = false
-                    end
-                end
-                if pass and (b.isConstruct == true or b.IsConstruct == true or b.active == false or b.Active == false or b.Destroyed == true) then
-                    pass = false
-                end
-                if pass and AllianceBuildHandler.IsAllianceMine and b.buildType ~= nil then
-                    local okMine, isM = pcall(AllianceBuildHandler.IsAllianceMine, AllianceBuildHandler, b.buildType)
-                    if okMine and isM == false then
-                        pass = false
-                    end
-                end
-                if pass and b.buildProgress ~= nil then
-                    local bp = b.buildProgress
-                    if type(bp) == "number" and bp < 100 then
-                        pass = false
-                    elseif type(bp) == "table" then
-                        local rawBpRem = bp.remain
-                        local bpRem = tonumber(rawBpRem) or 0
-                        if bpRem > 0 then
-                            pass = false
-                        end
-                    end
-                end
-                if pass and (b.isFighting == true or b.IsFighting == true) then
-                    pass = false
-                end
-                if pass and WorldMapHandler and WorldMapHandler.GetChar then
-                    local mineObj = WorldMapHandler:GetChar(b.charId)
-                    if type(mineObj) == "table" and (mineObj.isFighting == true or mineObj.IsFighting == true) then
-                        pass = false
-                    end
-                end
-                local rType = nil
-                local rIdx = nil
-                if pass then
-                    if AllianceBuildHandler.GetResTypeByAllianceMineType and b.buildType ~= nil then
-                        local okRt, rtVal = pcall(AllianceBuildHandler.GetResTypeByAllianceMineType, AllianceBuildHandler, b.buildType)
-                        if okRt and rtVal ~= nil then
-                            rType = rtVal
-                        end
-                    end
-                    if rType == nil and message_pb and b.buildType ~= nil then
-                        if b.buildType == message_pb.AllianceFoodMine then rType = resConst[1]
-                        elseif b.buildType == message_pb.AllianceWoodMine then rType = resConst[2]
-                        elseif b.buildType == message_pb.AllianceStoneMine then rType = resConst[3]
-                        elseif b.buildType == message_pb.AllianceGoldMine then rType = resConst[4]
-                        end
-                    end
-                    rIdx = (rType ~= nil) and constToIdx[tonumber(rType) or rType] or nil
-                    if not rIdx or not enFlags[rIdx] then
-                        pass = false
-                    elseif WorldMapHandler.CanCollectRss and WorldMapHandler:CanCollectRss(resConst[rIdx]) ~= true then
-                        pass = false
-                    end
-                end
-                local remVal = 0
-                if pass then
-                    if type(b.mineCollectInfo) == "table" and b.mineCollectInfo.remain ~= nil then
-                        remVal = tonumber(b.mineCollectInfo.remain) or 0
-                    elseif b.remain ~= nil then
-                        remVal = tonumber(b.remain) or 0
-                    end
-                    if remVal <= 0 or (minRemain > 0 and remVal < minRemain) then
-                        pass = false
-                    end
-                end
-                local mx, my = nil, nil
-                if pass then
-                    local bPos = b.pos
-                    if type(bPos) == "table" then
-                        mx = tonumber(bPos.x or bPos.X)
-                        my = tonumber(bPos.y or bPos.Y)
-                    elseif type(bPos) == "userdata" then
-                        mx = tonumber(bPos.x)
-                        my = tonumber(bPos.y)
-                    end
-                    if not mx or not my then
-                        mx = tonumber(b.x or b.X)
-                        my = tonumber(b.y or b.Y)
-                    end
-                    if not mx or not my then
-                        pass = false
-                    end
-                end
-                if pass then
-                    local dx = mx - cxVal
-                    local dy = my - cyVal
-                    local distSq = dx * dx + dy * dy
-                    local rawKm = math.sqrt(distSq) / 10.0
-                    if maxDistKm <= 0 or rawKm <= maxDistKm then
-                        local cand = {
-                            b = b,
-                            charId = b.charId,
-                            cidStr = cidStr,
-                            x = mx,
-                            y = my,
-                            distSq = distSq,
-                            rawKm = rawKm,
-                            dispKm = math.ceil(rawKm),
-                            remain = math.floor(remVal),
-                            rIdx = rIdx,
-                            rType = rType or resConst[rIdx],
-                        }
-                        local better = (bestMine == nil)
-                            or (cand.distSq < bestMine.distSq)
-                            or (cand.distSq == bestMine.distSq and cand.remain > bestMine.remain)
-                            or (cand.distSq == bestMine.distSq and cand.remain == bestMine.remain and cand.cidStr < bestMine.cidStr)
-                        if better then
-                            bestMine = cand
-                        end
-                    end
-                end
-            end
-        end
-
-        if not bestMine then
-            return false
-        end
-
-        local rawHeroCap = HeroHandler and HeroHandler.GetHeroLeadershipWithVice and HeroHandler:GetHeroLeadershipWithVice(mainHeroId, nil, false, true) or nil
-        local heroCap = tonumber(rawHeroCap) or 10000
-        if heroCap <= 0 then heroCap = 10000 end
-        local sendUnits, totalSelected, estCarryLoad = calcFarmUnitsAndLoad(heroCap, openSlotsVal, bestMine.rType, bestMine.rIdx, 1, bestMine.remain, true)
-        if not sendUnits or totalSelected <= 0 or not WorldMgr or not WorldMgr.DispatchTroopReq then
-            return false
-        end
-
-        self._farmMarchByHero[mainHeroId] = {
-            resType = bestMine.rIdx,
-            charId  = bestMine.charId,
-            x       = bestMine.x,
-            y       = bestMine.y,
-            lv      = 1,
-            estLoad = math.max(25000, math.min(estCarryLoad, bestMine.remain)),
-            ts      = nowMs,
-        }
-        self._farmClaimedNodes[tostring(bestMine.charId)] = { expMs = nowMs + 90000, x = bestMine.x, y = bestMine.y }
-        self._lastPendingHeroId = mainHeroId
-        self._lastPendingCharId = bestMine.charId
-        self._lastPendingResIdx = bestMine.rIdx
-        self._lastPendingTs     = nowMs
-        self._farmCanAckBurst   = (openSlotsVal >= 2)
-
-        local troopTag = nil
-        if UIDataWorldMapMgr and UIDataWorldMapMgr.GetCurCreateTroopTag then
-            local okTag, tVal = pcall(UIDataWorldMapMgr.GetCurCreateTroopTag, UIDataWorldMapMgr)
-            if okTag and type(tVal) == "string" and tVal ~= "" then
-                troopTag = tVal
-            end
-        end
-        if WorldMapHandler and WorldMapHandler.SetStayAfterBattle then
-            WorldMapHandler:SetStayAfterBattle(false)
-        end
-        self._farmDispatching = true
-        WorldMgr:DispatchTroopReq({ [1] = mainHeroId }, sendUnits, troopTag, { x = bestMine.x, y = bestMine.y }, bestMine.charId, false)
-        self._farmDispatching = false
-
-        if GameServerLog then
-            GameServerLog(
-                "AutoFogFarm",
-                tostring(bestMine.rType) .. "|1",
-                tostring(mainHeroId) .. "|" .. tostring(math.floor(totalSelected)),
-                tostring(math.floor(bestMine.x)) .. "," .. tostring(math.floor(bestMine.y)) .. "|" .. tostring(bestMine.dispKm) .. "|" .. tostring(bestMine.remain)
-            )
-        end
-        self.autoFarmWaitMs = 200
-        return true
-    end
-
-    -- 9. R1 Alliance Mine priority, then R4 Nearest-First Multi-Level Sweep across ALL enabled resources
-    local cx, cy = nil, nil
-    if type(cityChar.pos) == "table" then
-        cx = tonumber(cityChar.pos.x or cityChar.pos.X)
-        cy = tonumber(cityChar.pos.y or cityChar.pos.Y)
-    elseif type(cityChar.pos) == "userdata" then
-        cx = tonumber(cityChar.pos.x)
-        cy = tonumber(cityChar.pos.y)
-    end
-    local openSlotsNow = math.max(1, math.min(effMaxFarmMarches - activeMarches, #idleGathHeroes))
-    local mainHeroCapNow = (#idleGathHeroes > 0 and tonumber(idleGathHeroes[1].cap)) or 10000
-    if mainHeroCapNow <= 0 then mainHeroCapNow = 10000 end
-    local _, _, maxCarryLoadNow = calcFarmUnitsAndLoad(mainHeroCapNow, 1, resConst[1], 1, 1, 999999999)
-    self._farmMaxCarryLoad = tonumber(maxCarryLoadNow) or 0
-    self._farmActiveMarches = activeMarches
-    local cfgNow = readAutoFarmCfg(cacheDir)
-    if not self._farmWasEnabled then
-        self._farmWasEnabled = true
-        local stagMs = (cfgNow and tonumber(cfgNow.FARM_STAGGER_MS)) or 0
-        if cfgNow and (tonumber(cfgNow.BOX_COUNT) or 1) > 1 then
-            stagMs = 0
-        elseif stagMs > 4500 then
-            stagMs = 4500
-        end
-        if stagMs > 0 then
-            self._farmStartReadyAtMs = nowMs + stagMs
-            self.autoFarmWaitMs = math.min(250, stagMs)
-            return
-        end
-    end
-    local readyAt = tonumber(self._farmStartReadyAtMs) or 0
-    if readyAt > 0 and nowMs < readyAt then
-        self.autoFarmWaitMs = math.min(250, readyAt - nowMs)
+    -- Resume pending dispatch after out-of-view UpdateViewReq sync
+    if type(self._farmPendingDispatch) == "table" then
+        local pend = self._farmPendingDispatch
+        self._farmPendingDispatch = nil
+        self._farmSweepActive = true
+        self.autoFarmHeroId = mainHeroId
+        self._farmBusyChars = busyCharIds
+        self:HandleAutoFarmSearchResult(pend.rssType, pend.lv, "__FARM_GO__", pend)
         return
     end
-    self._farmStartReadyAtMs = 0
-    local allyEnabled = (Utils:FileExists(cacheDir .. "autofarm_alliance.on") == true)
-    if cfgNow and cfgNow.FARM_ALLIANCE ~= nil then
-        allyEnabled = (cfgNow.FARM_ALLIANCE == 1)
-    end
-    if allyEnabled and (not self._farmSweepActive) then
-        if tryDispatchAllianceMine(cx, cy, openSlotsNow) then
-            return
-        end
-    end
 
-    -- Resume pending view-sync verification for a remote farm node before starting a new search
-    if type(self._farmPendingVerify) == "table" then
-        local pv = self._farmPendingVerify
-        self._farmPendingVerify = nil
-        local pvTs = tonumber(pv.ts) or 0
-        if self._farmSweepActive and self._farmSweepBest and (pvTs <= 0 or (nowMs >= pvTs and (nowMs - pvTs) <= 10000)) then
-            self.autoFarmHeroId = mainHeroId
-            self._farmOpenSlots = openSlotsNow
-            self._farmBusyChars = busyCharIds
-            self._farmVerifyResume = true
-            self._farmVerifyAttempt = tonumber(pv.attempt) or 1
-            self:HandleAutoFarmSearchResult(pv.rssType, pv.lvNum, nil)
-            return
-        end
-    end
-
+    -- 9. Nearest-First Multi-Level Sweep (1 .. maxLv) over Balanced Deficit-Sorted Resource Queue
+    local cx = (type(cityChar.pos) == "table" and tonumber(cityChar.pos.x)) or nil
+    local cy = (type(cityChar.pos) == "table" and tonumber(cityChar.pos.y)) or nil
     local lastProg = tonumber(self._farmLastProgressMs) or tonumber(self._farmSweepStartMs) or tonumber(self._farmStepStartMs) or 0
     local stallAge = (lastProg > 0 and nowMs >= lastProg) and (nowMs - lastProg) or 0
     local cityMoved = false
@@ -1401,86 +1105,41 @@ return function(self)
             eligible = fallbackEligible
         end
 
-        -- Cache-First Fast Dispatch: if RssSearchData.LocalData ALREADY has fresh results for our
-        -- enabled resources (e.g. from the previous march's sweep), dispatch immediately with 0 searches!
-        self.autoFarmHeroId = mainHeroId
-        self._farmOpenSlots = openSlotsNow
-        self._farmBusyChars = busyCharIds
-        if RssSearchData and type(RssSearchData.LocalData) == "table" and self.SelectBestAutoFarmPoint then
-            local mapTick = (MapData and ((type(MapData.tick) == "table" and tonumber(MapData.tick.Tick)) or tonumber(MapData.tick))) or nil
-            local cachedBest = nil
-            local freshKeysCount = 0
-            local totalKeysCount = 0
-            local function isBetterCached(a, b)
-                if not a then return false end
-                if not b then return true end
-                if (a.canClear == true) ~= (b.canClear == true) then return (a.canClear == true) end
-                if a.distSq ~= b.distSq then return a.distSq < b.distSq end
-                if a.lv ~= b.lv then return a.lv > b.lv end
-                if a.remain ~= b.remain then return a.remain > b.remain end
-                local ca = (type(a.pt) == "table" and a.pt.CharId ~= nil) and tostring(a.pt.CharId) or ""
-                local cb = (type(b.pt) == "table" and b.pt.CharId ~= nil) and tostring(b.pt.CharId) or ""
-                return ca < cb
-            end
-            for oi = 1, #eligible do
-                local rI = eligible[oi]
-                local rT = resConst[rI]
-                local rMax = (type(RssSearchData.MaxLv) == "table" and tonumber(RssSearchData.MaxLv[rT])) or 0
-                local mLv = (rMax and rMax >= 1) and math.min(6, math.floor(rMax)) or 6
-                for olv = 1, mLv do
-                    totalKeysCount = totalKeysCount + 1
-                    local oKey = nil
-                    if self.GetKey then
-                        local okK, kVal = pcall(self.GetKey, self, rT, olv)
-                        if okK then oKey = kVal end
-                    end
-                    local cEntry = (oKey ~= nil) and RssSearchData.LocalData[oKey] or nil
-                    if type(cEntry) == "table" and type(cEntry.Points) == "table" then
-                        local cTick = tonumber(cEntry.Tick)
-                        local afTs = tonumber(cEntry._afTs)
-                        local tickFresh = (not mapTick) or (not cTick) or ((mapTick - cTick) <= 15)
-                        local tsFresh = (not afTs) or (nowMs >= afTs and (nowMs - afTs) <= 25000)
-                        if tickFresh and tsFresh then
-                            freshKeysCount = freshKeysCount + 1
-                            if #cEntry.Points > 0 then
-                                local cPt, cMeta = self:SelectBestAutoFarmPoint(cEntry.Points, olv, rI)
-                                if cPt and not cMeta then
-                                    cMeta = {
-                                        pt     = cPt,
-                                        distSq = 0,
-                                        rawKm  = tonumber(self.autoFarmLastKm) or 0,
-                                        dispKm = tonumber(self.autoFarmLastKm) or 0,
-                                        lv     = olv,
-                                        remain = tonumber(self.autoFarmLastRemain) or 0,
-                                        resIdx = rI,
-                                    }
-                                end
-                                if cMeta then
-                                    cMeta.resIdx  = rI
-                                    cMeta.rssType = rT
-                                    cMeta.lv      = cMeta.lv or olv
-                                    if isBetterCached(cMeta, cachedBest) then
-                                        cachedBest = cMeta
-                                    end
-                                end
-                            end
-                        end
-                    end
-                end
-            end
-            if cachedBest ~= nil and freshKeysCount >= totalKeysCount then
-                self._farmSearchOrder    = eligible
-                self._farmSweepBest      = cachedBest
-                self._farmSweepActive    = true
-                self._farmSteppingActive = false
-                self._farmSweepGen       = (tonumber(self._farmSweepGen) or 0) + 1
-                self._farmLastProgressMs = nowMs
-                self._farmSweepCityPos   = (cx and cy) and { x = cx, y = cy } or nil
-                self._farmCacheFastDispatch = true
-                self:HandleAutoFarmSearchResult(cachedBest.rssType, cachedBest.lv, nil)
-                return
+        local parity = { [1] = 1.00, [2] = 1.00, [3] = 0.75, [4] = 0.45 }
+        local needCost = (CityBuildHandler and type(CityBuildHandler._autoBuildNeedCost) == "table") and CityBuildHandler._autoBuildNeedCost or nil
+        if needCost and (nowMs - (tonumber(needCost.ts) or 0)) > 35000 then
+            needCost = nil
+        end
+
+        local minRawNorm = nil
+        for i = 1, #eligible do
+            local r = eligible[i]
+            local rn = curRss[r] / parity[r]
+            if minRawNorm == nil or rn < minRawNorm then
+                minRawNorm = rn
             end
         end
+        local marchCreditNorm = math.max(120000, math.max(0, minRawNorm or 0) * 0.20)
+
+        local scores = {}
+        for i = 1, #eligible do
+            local r = eligible[i]
+            local bNeed = (needCost and tonumber(needCost[r])) or 0
+            local netRss = (curRss[r] + (inFlightRss[r] or 0)) - bNeed
+            scores[r] = (netRss / parity[r]) + ((activeByRes[r] or 0) * marchCreditNorm)
+        end
+
+        table.sort(eligible, function(a, b)
+            local sa, sb = scores[a], scores[b]
+            if math.abs(sa - sb) > 1000 then
+                return sa < sb
+            end
+            local aa, ab = (activeByRes[a] or 0), (activeByRes[b] or 0)
+            if aa ~= ab then return aa < ab end
+            local ca, cb = (tonumber(self._farmResCount[a]) or 0), (tonumber(self._farmResCount[b]) or 0)
+            if ca ~= cb then return ca < cb end
+            return a < b
+        end)
 
         self._farmSearchOrder    = eligible
         self._farmOrderIdx       = 1
@@ -1522,7 +1181,6 @@ return function(self)
     self._farmSweepLv = curLv
 
     self.autoFarmHeroId     = mainHeroId
-    self._farmOpenSlots     = math.max(1, math.min(effMaxFarmMarches - activeMarches, #idleGathHeroes))
     self._farmBusyChars     = busyCharIds
     self._farmSearchingIdx  = chosenIdx
     self._farmSweepQueryCnt = (tonumber(self._farmSweepQueryCnt) or 0) + 1
@@ -1533,10 +1191,10 @@ end
     p_rss_tick['src'] = rss_src
 
     p_rss_handle = compile_lua_proto(r"""
-return function(self, rssType, level, key)
+return function(self, rssType, level, key, resumePend)
     if not self then return end
     self.isAutoFarmSearch = false
-    if not self._farmSweepActive then
+    if not resumePend and not self._farmSweepActive then
         return
     end
 
@@ -1556,14 +1214,6 @@ return function(self, rssType, level, key)
         [resConst[4]] = 4,
     }
 
-    local isVerifyResume = (self._farmVerifyResume == true)
-    local isCacheFast = (self._farmCacheFastDispatch == true)
-    local skipSweep = isVerifyResume or isCacheFast
-    local verifyAttempt = isVerifyResume and (tonumber(self._farmVerifyAttempt) or 1) or 0
-    self._farmVerifyResume = false
-    self._farmVerifyAttempt = nil
-    self._farmCacheFastDispatch = false
-
     local lvNum = math.max(1, math.floor(tonumber(level) or tonumber(self._farmSweepLv) or 1))
     local rIdx  = (rssType ~= nil and constToIdx[tonumber(rssType) or rssType]) or tonumber(self._farmSearchingIdx) or 1
     local curResType = rssType or resConst[rIdx]
@@ -1571,101 +1221,69 @@ return function(self, rssType, level, key)
     local maxLv = (rawMax and rawMax >= 1) and math.min(6, math.floor(rawMax)) or 6
     if maxLv < 1 then maxLv = 1 end
 
-    local function isBetterFarmCandidate(a, b)
-        if not a then return false end
-        if not b then return true end
-        if (a.canClear == true) ~= (b.canClear == true) then return (a.canClear == true) end
-        if a.distSq ~= b.distSq then return a.distSq < b.distSq end
-        if a.lv ~= b.lv then return a.lv > b.lv end
-        if a.remain ~= b.remain then return a.remain > b.remain end
-        local ca = (type(a.pt) == "table" and a.pt.CharId ~= nil) and tostring(a.pt.CharId) or ""
-        local cb = (type(b.pt) == "table" and b.pt.CharId ~= nil) and tostring(b.pt.CharId) or ""
-        return ca < cb
-    end
-
-    local function readClanTargetAid(cDir)
-        local cidVal = 0
-        if cDir ~= "" and io and io.open then
-            local fClan = io.open(cDir .. "autoclan_cfg.txt", "r")
-            if fClan then
-                for line in fClan:lines() do
-                    local k, v = string.match(line, "^%s*([%w_]+)%s*=%s*(.-)%s*$")
-                    if k == "TARGET_AID" then
-                        cidVal = tonumber(v) or 0
-                    end
+    -- Read MAX_KM / MIN_RSS / territory config for cross-resource check and pre-dispatch re-validation
+    local maxDistKm = 50
+    local minRemain = 100
+    local isTerrMode = false
+    local cacheDir = (eng and eng.GetCachePath and eng.GetCachePath()) or ""
+    if cacheDir ~= "" then
+        if Utils and Utils.FileExists and Utils:FileExists(cacheDir .. "autofarm_territory.on") then
+            isTerrMode = true
+        end
+        local fCfg = io and io.open and io.open(cacheDir .. "autofarm_cfg.txt", "r")
+        if fCfg then
+            for line in fCfg:lines() do
+                local k, v = string.match(line, "^%s*([%w_]+)%s*=%s*(.-)%s*$")
+                if k == "MAX_KM" then
+                    maxDistKm = tonumber(v) or 50
+                elseif k == "MIN_RSS" then
+                    minRemain = tonumber(v) or 100
                 end
-                fClan:close()
             end
-        end
-        return cidVal
-    end
-
-    local function chainNextSearch(nextOrdIdx, nextLvNum)
-        local nIdx = self._farmSearchOrder[nextOrdIdx]
-        local nRes = resConst[nIdx]
-        self._farmOrderIdx = nextOrdIdx
-        self._farmCurLv = nextLvNum
-        self._farmSweepLv = nextLvNum
-        self._farmSearchingIdx = nIdx
-        self._farmSteppingActive = true
-        self.autoFarmWaitMs = 150
-        local depth = tonumber(self._farmSearchChainDepth) or 0
-        if depth >= 24 then return end
-        -- In real RoK, NetMessageMgr removes the completed ApiSearchRssReq callback AFTER cbFunc returns,
-        -- so HasRequest(ApiSearchRssReq) is STILL true here; send directly via NetMessageMgr when available.
-        if NetMessageMgr and NetMessageMgr.GetStruct and NetMessageMgr.SendRequest
-            and api_module and api_module.ApiSearchRssReq and api_module.ApiSearchRssAck
-            and self.HandlePointsAfterSearch then
-            local okS, rq = pcall(NetMessageMgr.GetStruct, NetMessageMgr, api_module.ApiSearchRssReq)
-            if okS and rq then
-                rq.ResType = nRes
-                rq.Level = nextLvNum
-                self._farmSearchChainDepth = depth + 1
-                self._farmSweepQueryCnt = (tonumber(self._farmSweepQueryCnt) or 0) + 1
-                self.isAutoFarmSearch = true
-                local okSend = pcall(
-                    NetMessageMgr.SendRequest,
-                    NetMessageMgr,
-                    api_module.ApiSearchRssReq,
-                    rq,
-                    function(isErr, content)
-                        if not isErr then
-                            self:HandlePointsAfterSearch(nRes, nextLvNum, content)
-                        else
-                            self.isAutoFarmSearch = false
-                            self.autoFarmWaitMs = 200
-                        end
-                    end,
-                    api_module.ApiSearchRssAck
-                )
-                self._farmSearchChainDepth = depth
-                if okSend then return end
-                self.isAutoFarmSearch = false
-            end
-        end
-        local reqBusy = NetMessageMgr and api_module and api_module.ApiSearchRssReq and NetMessageMgr:HasRequest(api_module.ApiSearchRssReq)
-        if (not reqBusy) and self.Search then
-            self._farmSearchChainDepth = depth + 1
-            self._farmSweepQueryCnt = (tonumber(self._farmSweepQueryCnt) or 0) + 1
-            self.isAutoFarmSearch = true
-            pcall(self.Search, self, nRes, nextLvNum)
-            self._farmSearchChainDepth = depth
+            fCfg:close()
         end
     end
 
-    if not skipSweep then
+    local winner = nil
+    local bestPt = nil
+    if type(resumePend) == "table" and type(resumePend.winner) == "table" then
+        winner = resumePend.winner
+        bestPt = winner.pt
+        if not bestPt then
+            self._farmSweepActive = false
+            self._farmSteppingActive = false
+            self._farmSweepBest = nil
+            self._farmCurLv = 0
+            self._farmSweepLv = 0
+            self._farmOrderIdx = 1
+            return
+        end
+        rIdx = tonumber(winner.resIdx) or rIdx
+        rssType = resumePend.rssType or winner.rssType or resConst[rIdx] or rssType
+        lvNum = tonumber(resumePend.lv) or tonumber(winner.lv) or lvNum
+        self.autoFarmLastKm = resumePend.lastKm or winner.dispKm or self.autoFarmLastKm or 0
+        self.autoFarmLastRemain = resumePend.lastRemain or winner.remain or self.autoFarmLastRemain or 0
+    else
+        local function isBetterFarmCandidate(a, b)
+            if not a then return false end
+            if not b then return true end
+            if a.distSq ~= b.distSq then return a.distSq < b.distSq end
+            if a.lv ~= b.lv then return a.lv > b.lv end
+            if a.remain ~= b.remain then return a.remain > b.remain end
+            local ca = (type(a.pt) == "table" and a.pt.CharId ~= nil) and tostring(a.pt.CharId) or ""
+            local cb = (type(b.pt) == "table" and b.pt.CharId ~= nil) and tostring(b.pt.CharId) or ""
+            return ca < cb
+        end
+
         local points = nil
         if RssSearchData and type(RssSearchData.LocalData) == "table" and key ~= nil then
             local entry = RssSearchData.LocalData[key]
-            if type(entry) == "table" then
-                entry._afTs = nowMs
-                if type(entry.Points) == "table" then
-                    points = entry.Points
-                end
+            if type(entry) == "table" and type(entry.Points) == "table" then
+                points = entry.Points
             end
         end
 
-        local bestPt, bestMeta = nil, nil
+        local bestMeta = nil
         if points and #points > 0 and self.SelectBestAutoFarmPoint then
             bestPt, bestMeta = self:SelectBestAutoFarmPoint(points, lvNum, rIdx)
         end
@@ -1692,10 +1310,12 @@ return function(self, rssType, level, key)
             end
         end
 
-        -- Sweep ascending 1 .. maxLv, chaining immediately to next level without waiting for outer timer
+        -- Sweep ascending 1 .. maxLv so nearby lower-level nodes are never skipped for distant Lv 6
         if lvNum < maxLv then
-            local curOrd = tonumber(self._farmOrderIdx) or 1
-            chainNextSearch(curOrd, lvNum + 1)
+            self._farmCurLv = lvNum + 1
+            self._farmSweepLv = lvNum + 1
+            self._farmSteppingActive = true
+            self.autoFarmWaitMs = 150
             return
         end
 
@@ -1705,74 +1325,51 @@ return function(self, rssType, level, key)
             if type(self._resExhaustUntil) ~= "table" then self._resExhaustUntil = {} end
             self._resExhaustUntil[rIdx] = nowMs + 45000
         end
-    end
 
-    -- Read MAX_KM / MIN_RSS / territory config for cross-resource check and pre-dispatch re-validation
-    local maxDistKm = 50
-    local minRemain = 100
-    local isTerrMode = false
-    local cacheDir = (eng and eng.GetCachePath and eng.GetCachePath()) or ""
-    if cacheDir ~= "" then
-        if Utils and Utils.FileExists and Utils:FileExists(cacheDir .. "autofarm_territory.on") then
-            isTerrMode = true
-        end
-        local fCfg = io and io.open and io.open(cacheDir .. "autofarm_cfg.txt", "r")
-        if fCfg then
-            for line in fCfg:lines() do
-                local k, v = string.match(line, "^%s*([%w_]+)%s*=%s*(.-)%s*$")
-                if k == "MAX_KM" then
-                    maxDistKm = tonumber(v) or 50
-                elseif k == "MIN_RSS" then
-                    minRemain = tonumber(v) or 100
-                end
-            end
-            fCfg:close()
-        end
-    end
-
-    -- Zero-cost cache scan across already-cached RssSearchData.LocalData for other enabled resources
-    if (not skipSweep) and RssSearchData and type(RssSearchData.LocalData) == "table" and self.SelectBestAutoFarmPoint and type(self._farmSearchOrder) == "table" then
-        local enabledSet = {}
-        for oi = 1, #self._farmSearchOrder do
-            enabledSet[self._farmSearchOrder[oi]] = true
-        end
-        local checkedKeys = {}
-        local mapTick = (MapData and ((type(MapData.tick) == "table" and tonumber(MapData.tick.Tick)) or tonumber(MapData.tick))) or nil
-        if self.GetKey then
+        -- Zero-cost cache scan across already-cached RssSearchData.LocalData for other enabled resources
+        if RssSearchData and type(RssSearchData.LocalData) == "table" and self.SelectBestAutoFarmPoint and type(self._farmSearchOrder) == "table" then
+            local enabledSet = {}
             for oi = 1, #self._farmSearchOrder do
-                local otherIdx = self._farmSearchOrder[oi]
-                if otherIdx ~= rIdx then
-                    local otherRes = resConst[otherIdx]
-                    local oRawMax = (type(RssSearchData.MaxLv) == "table" and tonumber(RssSearchData.MaxLv[otherRes])) or 0
-                    local oMaxLv = (oRawMax and oRawMax >= 1) and math.min(6, math.floor(oRawMax)) or 6
-                    for olv = 1, oMaxLv do
-                        local okK, oKey = pcall(self.GetKey, self, otherRes, olv)
-                        if okK and oKey ~= nil and not checkedKeys[oKey] then
-                            checkedKeys[oKey] = true
-                            local cEntry = RssSearchData.LocalData[oKey]
-                            if type(cEntry) == "table" and type(cEntry.Points) == "table" and #cEntry.Points > 0 then
-                                local cTick = tonumber(cEntry.Tick)
-                                local fresh = (not mapTick) or (not cTick) or ((mapTick - cTick) <= 15)
-                                if fresh then
-                                    local cPt, cMeta = self:SelectBestAutoFarmPoint(cEntry.Points, olv, otherIdx)
-                                    if cPt and not cMeta then
-                                        cMeta = {
-                                            pt     = cPt,
-                                            distSq = 0,
-                                            rawKm  = tonumber(self.autoFarmLastKm) or 0,
-                                            dispKm = tonumber(self.autoFarmLastKm) or 0,
-                                            lv     = olv,
-                                            remain = tonumber(self.autoFarmLastRemain) or 0,
-                                            resIdx = otherIdx,
-                                        }
-                                    end
-                                    if cMeta then
-                                        cMeta.resIdx  = otherIdx
-                                        cMeta.rssType = otherRes
-                                        cMeta.lv      = cMeta.lv or olv
-                                        cMeta.gen     = self._farmSweepGen
-                                        if isBetterFarmCandidate(cMeta, self._farmSweepBest) then
-                                            self._farmSweepBest = cMeta
+                enabledSet[self._farmSearchOrder[oi]] = true
+            end
+            local checkedKeys = {}
+            local mapTick = (MapData and tonumber(MapData.tick)) or nil
+            if self.GetKey then
+                for oi = 1, #self._farmSearchOrder do
+                    local otherIdx = self._farmSearchOrder[oi]
+                    if otherIdx ~= rIdx then
+                        local otherRes = resConst[otherIdx]
+                        local oRawMax = (type(RssSearchData.MaxLv) == "table" and tonumber(RssSearchData.MaxLv[otherRes])) or 0
+                        local oMaxLv = (oRawMax and oRawMax >= 1) and math.min(6, math.floor(oRawMax)) or 6
+                        for olv = 1, oMaxLv do
+                            local okK, oKey = pcall(self.GetKey, self, otherRes, olv)
+                            if okK and oKey ~= nil and not checkedKeys[oKey] then
+                                checkedKeys[oKey] = true
+                                local cEntry = RssSearchData.LocalData[oKey]
+                                if type(cEntry) == "table" and type(cEntry.Points) == "table" and #cEntry.Points > 0 then
+                                    local cTick = tonumber(cEntry.Tick)
+                                    local fresh = (not mapTick) or (not cTick) or ((mapTick - cTick) <= 15)
+                                    if fresh then
+                                        local cPt, cMeta = self:SelectBestAutoFarmPoint(cEntry.Points, olv, otherIdx)
+                                        if cPt and not cMeta then
+                                            cMeta = {
+                                                pt     = cPt,
+                                                distSq = 0,
+                                                rawKm  = tonumber(self.autoFarmLastKm) or 0,
+                                                dispKm = tonumber(self.autoFarmLastKm) or 0,
+                                                lv     = olv,
+                                                remain = tonumber(self.autoFarmLastRemain) or 0,
+                                                resIdx = otherIdx,
+                                            }
+                                        end
+                                        if cMeta then
+                                            cMeta.resIdx  = otherIdx
+                                            cMeta.rssType = otherRes
+                                            cMeta.lv      = cMeta.lv or olv
+                                            cMeta.gen     = self._farmSweepGen
+                                            if isBetterFarmCandidate(cMeta, self._farmSweepBest) then
+                                                self._farmSweepBest = cMeta
+                                            end
                                         end
                                     end
                                 end
@@ -1781,51 +1378,53 @@ return function(self, rssType, level, key)
                     end
                 end
             end
-        end
-        for lKey, cEntry in pairs(RssSearchData.LocalData) do
-            if not checkedKeys[lKey] and type(cEntry) == "table" and type(cEntry.Points) == "table" and #cEntry.Points > 0 and type(lKey) == "string" then
-                local rtStr, lvStr = string.match(lKey, "^key_(%d+)_(%d+)_")
-                local cRt = tonumber(rtStr)
-                local cLv = tonumber(lvStr)
-                local otherIdx = cRt and constToIdx[cRt] or nil
-                if otherIdx and enabledSet[otherIdx] and cLv then
-                    local cTick = tonumber(cEntry.Tick)
-                    local fresh = (not mapTick) or (not cTick) or ((mapTick - cTick) <= 15)
-                    if fresh then
-                        local cPt, cMeta = self:SelectBestAutoFarmPoint(cEntry.Points, cLv, otherIdx)
-                        if cPt and not cMeta then
-                            cMeta = {
-                                pt     = cPt,
-                                distSq = 0,
-                                rawKm  = tonumber(self.autoFarmLastKm) or 0,
-                                dispKm = tonumber(self.autoFarmLastKm) or 0,
-                                lv     = cLv,
-                                remain = tonumber(self.autoFarmLastRemain) or 0,
-                                resIdx = otherIdx,
-                            }
-                        end
-                        if cMeta then
-                            cMeta.resIdx  = otherIdx
-                            cMeta.rssType = cRt
-                            cMeta.lv      = cMeta.lv or cLv
-                            cMeta.gen     = self._farmSweepGen
-                            if isBetterFarmCandidate(cMeta, self._farmSweepBest) then
-                                self._farmSweepBest = cMeta
+            for lKey, cEntry in pairs(RssSearchData.LocalData) do
+                if not checkedKeys[lKey] and type(cEntry) == "table" and type(cEntry.Points) == "table" and #cEntry.Points > 0 and type(lKey) == "string" then
+                    local rtStr, lvStr = string.match(lKey, "^key_(%d+)_(%d+)_")
+                    local cRt = tonumber(rtStr)
+                    local cLv = tonumber(lvStr)
+                    local otherIdx = cRt and constToIdx[cRt] or nil
+                    if otherIdx and enabledSet[otherIdx] and cLv then
+                        local cTick = tonumber(cEntry.Tick)
+                        local fresh = (not mapTick) or (not cTick) or ((mapTick - cTick) <= 15)
+                        if fresh then
+                            local cPt, cMeta = self:SelectBestAutoFarmPoint(cEntry.Points, cLv, otherIdx)
+                            if cPt and not cMeta then
+                                cMeta = {
+                                    pt     = cPt,
+                                    distSq = 0,
+                                    rawKm  = tonumber(self.autoFarmLastKm) or 0,
+                                    dispKm = tonumber(self.autoFarmLastKm) or 0,
+                                    lv     = cLv,
+                                    remain = tonumber(self.autoFarmLastRemain) or 0,
+                                    resIdx = otherIdx,
+                                }
+                            end
+                            if cMeta then
+                                cMeta.resIdx  = otherIdx
+                                cMeta.rssType = cRt
+                                cMeta.lv      = cMeta.lv or cLv
+                                cMeta.gen     = self._farmSweepGen
+                                if isBetterFarmCandidate(cMeta, self._farmSweepBest) then
+                                    self._farmSweepBest = cMeta
+                                end
                             end
                         end
                     end
                 end
             end
         end
-    end
 
-    if not skipSweep then
         local nextOrd = (tonumber(self._farmOrderIdx) or 1) + 1
         local hasNextOrd = (type(self._farmSearchOrder) == "table" and nextOrd <= #self._farmSearchOrder)
 
         if self._farmSweepBest == nil then
             if hasNextOrd then
-                chainNextSearch(nextOrd, 1)
+                self._farmOrderIdx = nextOrd
+                self._farmCurLv = 1
+                self._farmSweepLv = 1
+                self._farmSteppingActive = true
+                self.autoFarmWaitMs = 150
                 return
             end
             self._farmSweepActive = false
@@ -1838,119 +1437,137 @@ return function(self, rssType, level, key)
             return
         end
 
-        -- R4: Continue sweeping remaining enabled resource types so we always pick the globally nearest node
-        if hasNextOrd and (tonumber(self._farmSweepQueryCnt) or 0) < 24 then
-            chainNextSearch(nextOrd, 1)
+        -- Bounded cross-resource network check if best found so far is distant (> 60% MaxDistKm)
+        if hasNextOrd and maxDistKm > 0 and (tonumber(self._farmSweepBest.rawKm) or 0) > (maxDistKm * 0.6) and (tonumber(self._farmSweepQueryCnt) or 0) < 10 then
+            self._farmOrderIdx = nextOrd
+            self._farmCurLv = 1
+            self._farmSweepLv = 1
+            self._farmSteppingActive = true
+            self.autoFarmWaitMs = 150
             return
         end
+
+        -- Restore winner metadata from _farmSweepBest
+        winner = self._farmSweepBest
+        bestPt = winner and winner.pt or nil
+        if not bestPt then
+            self._farmSweepActive = false
+            self._farmSteppingActive = false
+            self._farmSweepBest = nil
+            self._farmCurLv = 0
+            self._farmSweepLv = 0
+            self._farmOrderIdx = 1
+            self.autoFarmWaitMs = 4500
+            return
+        end
+
+        rIdx = tonumber(winner.resIdx) or rIdx
+        rssType = winner.rssType or resConst[rIdx] or rssType
+        lvNum = tonumber(winner.lv) or lvNum
+        self.autoFarmLastKm = winner.dispKm or self.autoFarmLastKm or 0
+        self.autoFarmLastRemain = winner.remain or self.autoFarmLastRemain or 0
     end
 
-    -- Restore winner metadata from _farmSweepBest
-    local winner = self._farmSweepBest
-    local bestPt = winner and winner.pt or nil
-    if not bestPt then
-        self._farmSweepActive = false
-        self._farmSteppingActive = false
-        self._farmSweepBest = nil
-        self._farmCurLv = 0
-        self._farmSweepLv = 0
-        self._farmOrderIdx = 1
-        self.autoFarmWaitMs = 4500
-        return
-    end
-
-    rIdx = tonumber(winner.resIdx) or rIdx
-    rssType = winner.rssType or resConst[rIdx] or rssType
-    lvNum = tonumber(winner.lv) or lvNum
-    self.autoFarmLastKm = winner.dispKm or self.autoFarmLastKm or 0
-    self.autoFarmLastRemain = winner.remain or self.autoFarmLastRemain or 0
-
-    -- Pre-dispatch re-validation via WorldMapHandler:GetChar(bestPt.CharId) + incoming troops scan
+    -- Pre-dispatch re-validation via WorldMapHandler:GetChar(bestPt.CharId) + AllChars contested check
     local cidStr = (bestPt.CharId ~= nil) and tostring(bestPt.CharId) or ""
     local busyMap = type(self._farmBusyChars) == "table" and self._farmBusyChars or {}
     local badMap  = type(self._farmBadNodes) == "table" and self._farmBadNodes or {}
-    local stillValid = (cidStr ~= "") and (not busyMap[cidStr]) and ((tonumber(badMap[cidStr]) or 0) <= nowMs)
+    local recentMap = type(self._farmRecentDispatches) == "table" and self._farmRecentDispatches or {}
+    local stillValid = (cidStr ~= "")
+        and (not busyMap[cidStr])
+        and ((tonumber(badMap[cidStr]) or 0) <= nowMs)
+        and ((tonumber(recentMap[cidStr]) or 0) <= nowMs)
+
     local bpx = tonumber(bestPt.X)
     local bpy = tonumber(bestPt.Y)
+
+    if stillValid and self.GetContestedFarmTargets then
+        local contestedCids, contestedDests = self:GetContestedFarmTargets()
+        if contestedCids[cidStr] then
+            stillValid = false
+        elseif bpx and bpy and #contestedDests > 0 then
+            for di = 1, #contestedDests do
+                local cd = contestedDests[di]
+                local cdx = bpx - cd.x
+                local cdy = bpy - cd.y
+                if (cdx * cdx + cdy * cdy) <= 25 then
+                    stillValid = false
+                    break
+                end
+            end
+        end
+    end
+
     local nodeObj = nil
     if stillValid and WorldMapHandler and WorldMapHandler.GetChar then
         nodeObj = WorldMapHandler:GetChar(bestPt.CharId)
-    end
-
-    -- Check real-game occupancy (rss.playerId, rss.rss_troops, player_name, isFighting, speed, etc.) AND ANY incoming march (enemy/ally/self)
-    if stillValid and self.IsFarmNodeContested then
-        if self:IsFarmNodeContested(bestPt.CharId, bpx, bpy, nodeObj) then
-            stillValid = false
-        end
-    end
-
-    -- If node is outside current client view (nodeObj == nil), sync view and wait up to 2 ticks (~1.8s)
-    -- so we can see occupied nodes and enemy marches heading to this tile before dispatching!
-    if stillValid and nodeObj == nil and bpx and bpy and WorldMgr and WorldMgr.UpdateViewReq then
-        if not isVerifyResume then
-            local lastSyncCid = self._farmViewSyncCid
-            local lastSyncTs = tonumber(self._farmViewSyncTs) or 0
-            local alreadySynced = (lastSyncCid == cidStr) and (lastSyncTs > 0) and (nowMs >= lastSyncTs) and ((nowMs - lastSyncTs) < 10000)
-            if not alreadySynced then
-                self._farmViewSyncCid = cidStr
-                self._farmViewSyncTs = nowMs
-                self._farmPendingVerify = {
-                    rssType = rssType,
-                    lvNum   = lvNum,
-                    ts      = nowMs,
-                    attempt = 1,
-                }
-                pcall(WorldMgr.UpdateViewReq, WorldMgr, bpx, bpy, 1, true)
-                self.autoFarmWaitMs = 900
-                return
-            end
-        elseif verifyAttempt < 2 then
-            self._farmPendingVerify = {
-                rssType = rssType,
-                lvNum   = lvNum,
-                ts      = nowMs,
-                attempt = verifyAttempt + 1,
+        if nodeObj == nil and (not resumePend) and WorldMgr and WorldMgr.UpdateViewReq and bpx and bpy then
+            -- Winner is outside current client view: sync view, wait 1 tick, then re-validate on resume
+            self._farmSweepActive = false
+            self._farmSteppingActive = false
+            self._farmSweepBest = nil
+            self._farmCurLv = 0
+            self._farmSweepLv = 0
+            self._farmOrderIdx = 1
+            self._farmPendingDispatch = {
+                winner     = winner,
+                rssType    = rssType,
+                lv         = lvNum,
+                ts         = nowMs,
+                lastKm     = self.autoFarmLastKm,
+                lastRemain = self.autoFarmLastRemain,
             }
-            self.autoFarmWaitMs = 900
+            WorldMgr:UpdateViewReq(bpx, bpy, 1, true)
+            self.autoFarmWaitMs = 400
             return
         end
-    end
 
-    if stillValid and type(nodeObj) == "table" then
-        if (tonumber(nodeObj.playerId) or 0) > 0 then
-            stillValid = false
-        elseif type(nodeObj.rss) == "table" and (tonumber(nodeObj.rss.troopId) or 0) > 0 then
-            stillValid = false
-        end
-        local curRem = nil
-        if type(nodeObj.RssInfo) == "table" and nodeObj.RssInfo.Remain ~= nil then
-            curRem = tonumber(nodeObj.RssInfo.Remain)
-        elseif type(nodeObj.rss) == "table" and nodeObj.rss.remain ~= nil then
-            curRem = tonumber(nodeObj.rss.remain)
-        end
-        if curRem ~= nil then
-            if curRem <= 0 or (minRemain > 0 and curRem < minRemain) then
+        if type(nodeObj) == "table" then
+            if self.IsAutoFarmNodeOccupied and self:IsAutoFarmNodeOccupied(nodeObj) then
                 stillValid = false
-            else
-                self.autoFarmLastRemain = math.floor(curRem)
             end
-        end
-        if stillValid and isTerrMode then
-            local myAsId = (UserHandler and UserHandler.GetAllianceId and tonumber((UserHandler:GetAllianceId()))) or 0
-            local myClanAid = readClanTargetAid(cacheDir)
-            local ownerAid = nil
-            if bpx and bpy and WorldMapHandler.GetTerritoryAtPos then
-                local okT, terr = pcall(WorldMapHandler.GetTerritoryAtPos, WorldMapHandler, bpx, bpy)
-                if okT and type(terr) == "table" and terr.active and not terr.disable and not terr.isSys then
-                    ownerAid = tonumber(terr.allianceId) or 0
+            local curRem = nil
+            if type(nodeObj.RssInfo) == "table" and nodeObj.RssInfo.Remain ~= nil then
+                curRem = tonumber(nodeObj.RssInfo.Remain)
+            elseif type(nodeObj.rss) == "table" and nodeObj.rss.remain ~= nil then
+                curRem = tonumber(nodeObj.rss.remain)
+            end
+            if curRem ~= nil then
+                if curRem <= 0 or (minRemain > 0 and curRem < minRemain) then
+                    stillValid = false
+                else
+                    self.autoFarmLastRemain = math.floor(curRem)
                 end
             end
-            if (ownerAid == nil or ownerAid <= 0) and type(nodeObj.rss) == "table" and type(nodeObj.rss.ownerAs) == "table" then
-                ownerAid = tonumber(nodeObj.rss.ownerAs.id)
-            end
-            local aidNum = tonumber(ownerAid) or 0
-            if aidNum > 0 and not ((myAsId > 0 and aidNum == myAsId) or (myClanAid > 0 and aidNum == myClanAid)) then
-                stillValid = false
+            if stillValid and isTerrMode then
+                local myAsId = (UserHandler and UserHandler.GetAllianceId and tonumber((UserHandler:GetAllianceId()))) or 0
+                local myClanAid = 0
+                if cacheDir ~= "" and io and io.open then
+                    local fClan = io.open(cacheDir .. "autoclan_cfg.txt", "r")
+                    if fClan then
+                        for line in fClan:lines() do
+                            local k, v = string.match(line, "^%s*([%w_]+)%s*=%s*(.-)%s*$")
+                            if k == "TARGET_AID" then
+                                myClanAid = tonumber(v) or 0
+                            end
+                        end
+                        fClan:close()
+                    end
+                end
+                local ownerAid = nil
+                if bpx and bpy and WorldMapHandler.GetTerritoryAtPos then
+                    local okT, terr = pcall(WorldMapHandler.GetTerritoryAtPos, WorldMapHandler, bpx, bpy)
+                    if okT and type(terr) == "table" and terr.active and not terr.disable and not terr.isSys then
+                        ownerAid = tonumber(terr.allianceId) or 0
+                    end
+                end
+                if (ownerAid == nil or ownerAid <= 0) and type(nodeObj.rss) == "table" and type(nodeObj.rss.ownerAs) == "table" then
+                    ownerAid = tonumber(nodeObj.rss.ownerAs.id)
+                end
+                local aidNum = tonumber(ownerAid) or 0
+                if aidNum > 0 and not ((myAsId > 0 and aidNum == myAsId) or (myClanAid > 0 and aidNum == myClanAid)) then
+                    stillValid = false
+                end
             end
         end
     end
@@ -1959,7 +1576,6 @@ return function(self, rssType, level, key)
     self._farmSweepActive = false
     self._farmSteppingActive = false
     self._farmSweepBest = nil
-    self._farmPendingVerify = nil
     self._farmCurLv = 0
     self._farmSweepLv = 0
     self._farmOrderIdx = 1
@@ -1967,7 +1583,7 @@ return function(self, rssType, level, key)
     if not stillValid then
         if cidStr ~= "" then
             if type(self._farmBadNodes) ~= "table" then self._farmBadNodes = {} end
-            self._farmBadNodes[cidStr] = nowMs + 120000
+            self._farmBadNodes[cidStr] = nowMs + 60000
         end
         self.autoFarmWaitMs = 150
         return
@@ -1986,102 +1602,209 @@ return function(self, rssType, level, key)
     local heroCap = tonumber(rawHeroCap) or 10000
     if heroCap <= 0 then heroCap = 10000 end
 
-    local openSlots = math.max(1, tonumber(self._farmOpenSlots) or 1)
-    local nodeRem = tonumber(self.autoFarmLastRemain) or 0
-    if not self.CalcAutoFarmUnits then
-        return
-    end
-    local sendUnits, totalSelected, estCarryLoad = self:CalcAutoFarmUnits(heroId, heroCap, openSlots, rssType, rIdx, lvNum, nodeRem, nodeObj)
-    if not sendUnits or totalSelected <= 0 or not WorldMgr or not WorldMgr.DispatchTroopReq then
-        return
-    end
-    -- If we cannot clear this node completely and we already have marches out gathering, wait for troops to return
-    -- instead of leaving a half-eaten node that won't despawn/respawn.
-    if (tonumber(self._farmActiveMarches) or 0) > 0 then
-        local chkRem = nodeRem
-        local sch = (WorldMapHandler and WorldMapHandler.GetCurSchema and WorldMapHandler:GetCurSchema()) or 0
-        if chkRem <= 0 and WorldMapHandler and WorldMapHandler.GetGatherTileConfig then
-            local okGc, gcVal = pcall(WorldMapHandler.GetGatherTileConfig, WorldMapHandler, rssType, lvNum or 1, sch)
-            if okGc and (type(gcVal) == "table" or type(gcVal) == "userdata") then
-                local okM, mv = pcall(function() return gcVal.Max or gcVal.ResCount or gcVal.Amount or gcVal.Capacity end)
-                if okM and tonumber(mv) and tonumber(mv) > 0 then chkRem = tonumber(mv) end
-            end
-        end
-        if chkRem <= 0 and lvNum then
-            local lvI = math.max(1, math.min(6, math.floor(tonumber(lvNum) or 1)))
-            local defMaxH = {
-                [1] = { 42000, 84000, 168000, 315000, 630000, 1260000 },
-                [2] = { 42000, 84000, 168000, 315000, 630000, 1260000 },
-                [3] = { 31500, 63000, 126000, 236250, 472500, 945000 },
-                [4] = { 20000, 40000, 80000,  150000, 300000, 600000 },
-            }
-            chkRem = (defMaxH[rIdx] or defMaxH[1])[lvI] or 0
-        end
-        if chkRem > 0 then
-            local chkRatio = nil
-            if type(nodeObj) == "table" and type(nodeObj.rss) == "table" and tonumber(nodeObj.rss.loadRatio) and tonumber(nodeObj.rss.loadRatio) > 0 then
-                chkRatio = tonumber(nodeObj.rss.loadRatio)
-            elseif WorldMapHandler and WorldMapHandler.GetRssLoadRatio then
-                local okR, rv = pcall(WorldMapHandler.GetRssLoadRatio, WorldMapHandler, rssType, lvNum or 1, sch)
-                if okR and tonumber(rv) and tonumber(rv) > 0 then chkRatio = tonumber(rv) end
-            end
-            if not chkRatio or chkRatio <= 0 then
-                local defR = { [1] = 1.0, [2] = 1.0, [3] = 1.4, [4] = 2.0 }
-                chkRatio = defR[rIdx] or 1.0
-            end
-            local needNodeLoad = math.ceil(chkRem * chkRatio)
-            if estCarryLoad + 0.001 < needNodeLoad then
-                self.autoFarmWaitMs = 4500
-                return
-            end
-        end
+    local function tryPosNum(v)
+        local n = tonumber(v)
+        if n and n > 0 then return n end
+        return nil
     end
 
-    local estYield = (nodeRem > 0) and math.min(estCarryLoad, nodeRem) or estCarryLoad
+    -- 1. Target Remaining Resource (nodeObj -> autoFarmLastRemain -> bestPt)
+    local nodeRem = nil
+    if type(nodeObj) == "table" then
+        if type(nodeObj.RssInfo) == "table" then nodeRem = tryPosNum(nodeObj.RssInfo.Remain) end
+        if not nodeRem and type(nodeObj.rss) == "table" then
+            nodeRem = tryPosNum(nodeObj.rss.remain) or tryPosNum(nodeObj.rss.max)
+        end
+    end
+    if not nodeRem then nodeRem = tryPosNum(self.autoFarmLastRemain) end
+    if not nodeRem and type(bestPt) == "table" then
+        if type(bestPt.RssInfo) == "table" then nodeRem = tryPosNum(bestPt.RssInfo.Remain) end
+        if not nodeRem and type(bestPt.Rss) == "table" then nodeRem = tryPosNum(bestPt.Rss.Remain) end
+    end
+    nodeRem = nodeRem or 0
+
+    -- 2. Resource Load Ratio (nodeObj.rss.loadRatio -> GetRssLoadRatio -> GetGatherTileConfig.LoadRaito -> fallback)
+    local loadRatio = nil
+    if type(nodeObj) == "table" and type(nodeObj.rss) == "table" then
+        loadRatio = tryPosNum(nodeObj.rss.loadRatio)
+    end
+    local schema = 0
+    if WorldMapHandler and WorldMapHandler.GetCurSchema then
+        local okS, sVal = pcall(WorldMapHandler.GetCurSchema, WorldMapHandler)
+        if okS and tonumber(sVal) then schema = tonumber(sVal) end
+    end
+    if not loadRatio and WorldMapHandler and WorldMapHandler.GetRssLoadRatio then
+        local okR, rVal = pcall(WorldMapHandler.GetRssLoadRatio, WorldMapHandler, rssType, lvNum or 1, schema)
+        if okR then loadRatio = tryPosNum(rVal) end
+    end
+    if not loadRatio and WorldMapHandler and WorldMapHandler.GetGatherTileConfig then
+        local okG, cfgVal = pcall(WorldMapHandler.GetGatherTileConfig, WorldMapHandler, rssType, lvNum or 1, schema)
+        if (not okG or type(cfgVal) ~= "table") and schema ~= 0 then
+            okG, cfgVal = pcall(WorldMapHandler.GetGatherTileConfig, WorldMapHandler, rssType, lvNum or 1, 0)
+        end
+        if okG and type(cfgVal) == "table" then
+            loadRatio = tryPosNum(cfgVal.LoadRaito) or tryPosNum(cfgVal.LoadRatio)
+        end
+    end
+    if not loadRatio then
+        local defRatios = { [1] = 1.0, [2] = 1.0, [3] = 1.4, [4] = 2.0 }
+        loadRatio = defRatios[rIdx] or 1.0
+    end
+
+    -- 3. Load Buff Multiplier (Troops_Load + Hero buff 8000)
+    local loadBuff = 0
+    if BuffHandler and BuffHandler.GetBuffValueByKey then
+        local okB, bVal = pcall(BuffHandler.GetBuffValueByKey, BuffHandler, "Troops_Load")
+        local bn = okB and tonumber(bVal) or nil
+        if bn and bn > 0 then loadBuff = loadBuff + bn end
+    end
+    if heroId and HeroHandler and HeroHandler.GetHeroBuffValue then
+        local okH, hVal = pcall(HeroHandler.GetHeroBuffValue, HeroHandler, heroId, nil, 8000)
+        local hn = okH and tonumber(hVal) or nil
+        if hn and hn > 0 then loadBuff = loadBuff + hn end
+    end
+    local bufFactor = 1.0 + math.max(0, loadBuff)
+
+    -- 4. Collect idle city units with uData.Load / GetUnitLoad
+    local rawUnits = TrainingHandler and TrainingHandler.GetAllUnit and TrainingHandler:GetAllUnit()
+    if type(rawUnits) ~= "table" or #rawUnits == 0 then
+        return
+    end
+
+    local uCands = {}
+    local totalIdle = 0
+    local siegeBld = const_pb and const_pb.SiegeWorkshop or nil
+    for i = 1, #rawUnits do
+        local u = rawUnits[i]
+        if type(u) == "table" and u.unitId then
+            local uc = math.floor(tonumber(u.unitCount) or 0)
+            if uc > 0 then
+                totalIdle = totalIdle + uc
+                local uData = TrainingHandler.GetUnitData and TrainingHandler:GetUnitData(u.unitId) or nil
+                local isSiege = false
+                local tier = 1
+                local typeVal = 99
+                if type(uData) == "table" then
+                    isSiege = ((siegeBld ~= nil and uData.BuildingType == siegeBld) or (tonumber(uData.Type) == 4))
+                    tier = tonumber(uData.Tier) or 1
+                    typeVal = tonumber(uData.Type) or 99
+                end
+                local rawLoad = type(uData) == "table" and tonumber(uData.Load) or nil
+                local unitBaseLoad = (rawLoad and rawLoad > 0) and rawLoad or nil
+                if not unitBaseLoad and TrainingHandler.GetUnitLoad then
+                    local okL, lv = pcall(TrainingHandler.GetUnitLoad, TrainingHandler, u.unitId)
+                    local ln = okL and tonumber(lv) or nil
+                    if ln and ln > 0 then unitBaseLoad = ln end
+                end
+                if not unitBaseLoad then
+                    unitBaseLoad = isSiege and 20 or 11
+                end
+                local effUnitLoad = unitBaseLoad * bufFactor
+                if not (tonumber(effUnitLoad) and tonumber(effUnitLoad) > 0) then
+                    effUnitLoad = (isSiege and 20 or 11) * bufFactor
+                end
+                uCands[#uCands + 1] = {
+                    unitId      = u.unitId,
+                    unitCount   = uc,
+                    isSiege     = isSiege,
+                    tier        = tier,
+                    typeVal     = typeVal,
+                    effUnitLoad = effUnitLoad,
+                }
+            end
+        end
+    end
+    if totalIdle <= 0 or #uCands == 0 then
+        return
+    end
+
+    -- Built-in resource-gathering sort: Siege FIRST, then Tier ASCENDING (T1 -> T5)
+    if #uCands > 1 then
+        table.sort(uCands, function(a, b)
+            if a.isSiege ~= b.isSiege then return a.isSiege end
+            if a.tier ~= b.tier then return a.tier < b.tier end
+            if (a.typeVal or 99) ~= (b.typeVal or 99) then return (a.typeVal or 99) < (b.typeVal or 99) end
+            return (tonumber(a.unitId) or 0) < (tonumber(b.unitId) or 0)
+        end)
+    end
+
+    -- 5. Built-in troop-adjustment loop (1.01 * nodeRem * loadRatio, capped at heroCap)
+    local sendUnits = {}
+    local count = 0
+    local estCarryLoad = 0
+    if nodeRem > 0 then
+        local totalLoad = math.ceil(1.01 * nodeRem * loadRatio)
+        for i = 1, #uCands do
+            if totalLoad <= 0 or count >= heroCap then break end
+            local uc = uCands[i]
+            local effUnitLoad = uc.effUnitLoad
+            local stackLoad = uc.unitCount * effUnitLoad
+            if totalLoad <= stackLoad then
+                local needCount = math.ceil(totalLoad / effUnitLoad)
+                if uc.unitCount < needCount then needCount = uc.unitCount end
+                local take = math.min(needCount, heroCap - count)
+                if take > 0 then
+                    sendUnits[#sendUnits + 1] = { unitId = uc.unitId, unitCount = take }
+                    count = count + take
+                    estCarryLoad = estCarryLoad + math.floor(take * effUnitLoad)
+                end
+                totalLoad = 0
+                break
+            else
+                local take = math.min(uc.unitCount, heroCap - count)
+                if take > 0 then
+                    sendUnits[#sendUnits + 1] = { unitId = uc.unitId, unitCount = take }
+                    count = count + take
+                    estCarryLoad = estCarryLoad + math.floor(take * effUnitLoad)
+                end
+                totalLoad = totalLoad - stackLoad
+                if count >= heroCap then break end
+            end
+        end
+    else
+        for i = 1, #uCands do
+            local remCap = heroCap - count
+            if remCap <= 0 then break end
+            local uc = uCands[i]
+            local take = math.min(uc.unitCount, remCap)
+            if take > 0 then
+                sendUnits[#sendUnits + 1] = { unitId = uc.unitId, unitCount = take }
+                count = count + take
+                estCarryLoad = estCarryLoad + math.floor(take * uc.effUnitLoad)
+            end
+        end
+    end
+    local totalSelected = count
+    if totalSelected <= 0 or not WorldMgr or not WorldMgr.DispatchTroopReq then
+        return
+    end
+
+    local estYield = (nodeRem > 0) and math.min(math.floor(estCarryLoad / math.max(1.0, loadRatio)), nodeRem) or estCarryLoad
     if type(self._farmMarchByHero) ~= "table" then self._farmMarchByHero = {} end
-    if type(self._farmClaimedNodes) ~= "table" then self._farmClaimedNodes = {} end
-    local dstX = tonumber(bestPt.X) or 0
-    local dstY = tonumber(bestPt.Y) or 0
     self._farmMarchByHero[heroId] = {
         resType = rIdx,
         charId  = bestPt.CharId,
-        x       = dstX,
-        y       = dstY,
-        lv      = lvNum,
         estLoad = math.max(25000, estYield),
         ts      = nowMs,
     }
+    if type(self._farmRecentDispatches) ~= "table" then self._farmRecentDispatches = {} end
     if cidStr ~= "" then
-        self._farmClaimedNodes[cidStr] = { expMs = nowMs + 120000, x = dstX, y = dstY }
-    end
-    if self.SyncAutoFarmClaimsFile then
-        local cDirDisp = (eng and eng.GetCachePath and eng.GetCachePath()) or nil
-        pcall(self.SyncAutoFarmClaimsFile, self, cDirDisp, nowMs)
+        self._farmRecentDispatches[cidStr] = nowMs + 30000
     end
     self._lastPendingHeroId = heroId
     self._lastPendingCharId = bestPt.CharId
     self._lastPendingResIdx = rIdx
     self._lastPendingTs     = nowMs
-    self._farmCanAckBurst   = (openSlots >= 2)
 
-    local troopTag = nil
-    if UIDataWorldMapMgr and UIDataWorldMapMgr.GetCurCreateTroopTag then
-        local okTag, tVal = pcall(UIDataWorldMapMgr.GetCurCreateTroopTag, UIDataWorldMapMgr)
-        if okTag and type(tVal) == "string" and tVal ~= "" then
-            troopTag = tVal
-        end
-    end
-    local dstPos = { x = dstX, y = dstY }
+    local dstPos = { x = bpx or 0, y = bpy or 0 }
     if WorldMapHandler and WorldMapHandler.SetStayAfterBattle then
         WorldMapHandler:SetStayAfterBattle(false)
     end
-    self._farmDispatching = true
-    WorldMgr:DispatchTroopReq({ [1] = heroId }, sendUnits, troopTag, dstPos, bestPt.CharId, false)
-    self._farmDispatching = false
+    WorldMgr:DispatchTroopReq({ [1] = heroId }, sendUnits, nil, dstPos, bestPt.CharId, false)
 
     if GameServerLog then
-        local px = math.floor(dstX)
-        local py = math.floor(dstY)
+        local px = math.floor(bpx or 0)
+        local py = math.floor(bpy or 0)
         local lKm = tostring(self.autoFarmLastKm or 0)
         local lRm = tostring(self.autoFarmLastRemain or 0)
         GameServerLog(
@@ -2091,7 +1814,7 @@ return function(self, rssType, level, key)
             tostring(px) .. "," .. tostring(py) .. "|" .. lKm .. "|" .. lRm
         )
     end
-    self.autoFarmWaitMs = (openSlots >= 2) and 50 or 600
+    self.autoFarmWaitMs = 600
 end
 """, '@RSH_HandleAutoFarmSearchResult.lua')
     p_rss_handle['src'] = rss_src
@@ -2105,8 +1828,6 @@ return function(self, points, lvNum, rIdx)
     local maxDistKm = 50
     local minRemain = 100
     local isTerrMode = false
-    local boxIndex = 0
-    local boxCount = 1
 
     local cacheDir = (eng and eng.GetCachePath and eng.GetCachePath()) or ""
     if cacheDir ~= "" then
@@ -2121,48 +1842,33 @@ return function(self, points, lvNum, rIdx)
                     maxDistKm = tonumber(v) or 50
                 elseif k == "MIN_RSS" then
                     minRemain = tonumber(v) or 100
-                elseif k == "BOX_INDEX" then
-                    boxIndex = math.max(0, math.floor(tonumber(v) or 0))
-                elseif k == "BOX_COUNT" then
-                    boxCount = math.max(1, math.floor(tonumber(v) or 1))
                 end
             end
             fCfg:close()
         end
     end
 
-    -- Resolve city coordinates (supports both Lua table and UnityEngine.Vector2 userdata); fail closed if unresolved
-    local function extractXY(pt)
-        local tp = type(pt)
-        if tp == "table" then
-            return tonumber(pt.x or pt.X or pt[1]), tonumber(pt.y or pt.Y or pt[2])
-        elseif tp == "userdata" then
-            local ok1, wx1, wy1 = pcall(function() return pt.x, pt.y end)
-            if ok1 and tonumber(wx1) and tonumber(wy1) then
-                return tonumber(wx1), tonumber(wy1)
-            end
-            local ok2, wx2, wy2 = pcall(function() return pt.X, pt.Y end)
-            if ok2 and tonumber(wx2) and tonumber(wy2) then
-                return tonumber(wx2), tonumber(wy2)
-            end
-        end
-        return nil, nil
-    end
+    -- Resolve city coordinates; fail closed (return nil) if city coords cannot be resolved
     local cx, cy = nil, nil
     if WorldMapHandler and WorldMapHandler.GetMyCityId and WorldMapHandler.GetChar then
         local cid = WorldMapHandler:GetMyCityId()
         local cObj = cid and WorldMapHandler:GetChar(cid)
-        if type(cObj) == "table" then
-            cx, cy = extractXY(cObj.pos)
+        local cPos = type(cObj) == "table" and cObj.pos or nil
+        if type(cPos) == "table" then
+            cx = tonumber(cPos.x)
+            cy = tonumber(cPos.y)
         end
     end
     if (not cx or not cy) and CityBuildHandler then
         local mp = (CityBuildHandler.GetMyCityPos and CityBuildHandler:GetMyCityPos()) or nil
-        if mp == nil and CityBuildHandler.GetMyCity then
+        if type(mp) ~= "table" and CityBuildHandler.GetMyCity then
             local mc = CityBuildHandler:GetMyCity()
             mp = type(mc) == "table" and mc.pos or nil
         end
-        cx, cy = extractXY(mp)
+        if type(mp) == "table" then
+            cx = tonumber(mp.x)
+            cy = tonumber(mp.y)
+        end
     end
     if not cx or not cy then
         return nil
@@ -2197,41 +1903,21 @@ return function(self, points, lvNum, rIdx)
     local function isBetterCand(a, b)
         if not a then return false end
         if not b then return true end
-        if (a.canClear == true) ~= (b.canClear == true) then return (a.canClear == true) end
         if a.distSq ~= b.distSq then return a.distSq < b.distSq end
         if a.lv ~= b.lv then return a.lv > b.lv end
         if a.remain ~= b.remain then return a.remain > b.remain end
         return tostring(a.pt.CharId) < tostring(b.pt.CharId)
     end
 
-    local maxCarryLoad = tonumber(self._farmMaxCarryLoad) or 0
-    local defRatiosSel = { [1] = 1.0, [2] = 1.0, [3] = 1.4, [4] = 2.0 }
-    local resConstSel = {
-        [1] = (const_pb and const_pb.Food)  or 1,
-        [2] = (const_pb and const_pb.Wood)  or 2,
-        [3] = (const_pb and const_pb.Stone) or 3,
-        [4] = (const_pb and const_pb.Coin)  or 4,
-    }
-    local curSchemaSel = (WorldMapHandler and WorldMapHandler.GetCurSchema and WorldMapHandler:GetCurSchema()) or 0
-    local selResType = (rIdx and resConstSel[rIdx]) or nil
-    local baseLoadRatio = nil
-    if selResType and WorldMapHandler and WorldMapHandler.GetRssLoadRatio then
-        local okR, rv = pcall(WorldMapHandler.GetRssLoadRatio, WorldMapHandler, selResType, lvNum or 1, curSchemaSel)
-        if okR and tonumber(rv) and tonumber(rv) > 0 then baseLoadRatio = tonumber(rv) end
-    end
-    if not baseLoadRatio or baseLoadRatio <= 0 then
-        baseLoadRatio = (rIdx and defRatiosSel[rIdx]) or 1.0
-    end
-
     local nowMs = (GameTimer and GameTimer.ServerTime and tonumber((GameTimer:ServerTime()))) or 0
     local busyMap = type(self._farmBusyChars) == "table" and self._farmBusyChars or {}
     local badMap  = type(self._farmBadNodes) == "table" and self._farmBadNodes or {}
-    local contestedCids, destPoints = nil, nil
-    if self.CollectContestedFarmTargets then
-        contestedCids, destPoints = self:CollectContestedFarmTargets()
+    local recentMap = type(self._farmRecentDispatches) == "table" and self._farmRecentDispatches or {}
+    local contestedCids, contestedDests = {}, {}
+    if self.GetContestedFarmTargets then
+        contestedCids, contestedDests = self:GetContestedFarmTargets()
     end
     local bestCand = nil
-    local allCands = {}
 
     for i = 1, #points do
         local pt = points[i]
@@ -2246,14 +1932,23 @@ return function(self, points, lvNum, rIdx)
             local rawKm = math.sqrt(distSq) / 10.0
             local dispKm = math.ceil(rawKm)
 
-            -- 0. Skip nodes already targeted by our own marches, recently rejected, or marked with a PlayerId
-            if busyMap[cidStr] or ((tonumber(badMap[cidStr]) or 0) > nowMs) then
+            -- 0. Skip nodes already targeted by our own marches, recently dispatched, recently rejected, or contested
+            if busyMap[cidStr] or ((tonumber(badMap[cidStr]) or 0) > nowMs) or ((tonumber(recentMap[cidStr]) or 0) > nowMs) then
                 pass = false
             end
-            if pass and ((tonumber(pt.PlayerId) or tonumber(pt.playerId) or 0) > 0
-                or (type(pt.RssInfo) == "table" and (tonumber(pt.RssInfo.PlayerId) or tonumber(pt.RssInfo.playerId) or 0) > 0)
-                or (type(pt.Rss) == "table" and (tonumber(pt.Rss.PlayerId) or tonumber(pt.Rss.playerId) or 0) > 0)) then
+            if pass and contestedCids[cidStr] then
                 pass = false
+            end
+            if pass and #contestedDests > 0 then
+                for di = 1, #contestedDests do
+                    local cd = contestedDests[di]
+                    local cdx = px - cd.x
+                    local cdy = py - cd.y
+                    if (cdx * cdx + cdy * cdy) <= 25 then
+                        pass = false
+                        break
+                    end
+                end
             end
 
             -- 1. Max Distance limit in Rise of Kingdoms UI km (0 <= rawKm <= maxDistKm)
@@ -2261,24 +1956,17 @@ return function(self, points, lvNum, rIdx)
                 pass = false
             end
 
-            -- 2. Minimum Remaining Resource, Unoccupied Node & Incoming March verification
+            -- 2. Minimum Remaining Resource & Unoccupied Node verification
             local rem = nil
             local nodeOwnerAid = nil
-            local nodeLoadRatio = baseLoadRatio
             if pass then
-                local nodeObj = nil
                 if WorldMapHandler and WorldMapHandler.GetChar then
-                    nodeObj = WorldMapHandler:GetChar(pt.CharId)
+                    local nodeObj = WorldMapHandler:GetChar(pt.CharId)
                     if type(nodeObj) == "table" then
                         if type(nodeObj.rss) == "table" and type(nodeObj.rss.ownerAs) == "table" then
                             nodeOwnerAid = tonumber(nodeObj.rss.ownerAs.id)
                         end
-                        if type(nodeObj.rss) == "table" and tonumber(nodeObj.rss.loadRatio) and tonumber(nodeObj.rss.loadRatio) > 0 then
-                            nodeLoadRatio = tonumber(nodeObj.rss.loadRatio)
-                        end
-                        if (tonumber(nodeObj.playerId) or 0) > 0 then
-                            pass = false
-                        elseif type(nodeObj.rss) == "table" and (tonumber(nodeObj.rss.troopId) or 0) > 0 then
+                        if self.IsAutoFarmNodeOccupied and self:IsAutoFarmNodeOccupied(nodeObj) then
                             pass = false
                         end
                         if type(nodeObj.RssInfo) == "table" and nodeObj.RssInfo.Remain ~= nil then
@@ -2286,11 +1974,6 @@ return function(self, points, lvNum, rIdx)
                         elseif type(nodeObj.rss) == "table" and nodeObj.rss.remain ~= nil then
                             rem = tonumber(nodeObj.rss.remain)
                         end
-                    end
-                end
-                if pass and self.IsFarmNodeContested then
-                    if self:IsFarmNodeContested(pt.CharId, px, py, nodeObj, contestedCids, destPoints) then
-                        pass = false
                     end
                 end
                 if rem == nil and type(pt.RssInfo) == "table" and pt.RssInfo.Remain ~= nil then
@@ -2332,40 +2015,15 @@ return function(self, points, lvNum, rIdx)
                     or (type(pt.Rss) == "table" and tonumber(pt.Rss.Level))
                     or tonumber(pt.Level)
                     or 1
-                local remFloor = math.floor(rem or 0)
-                local estRemForClear = remFloor
-                if estRemForClear <= 0 then
-                    if selResType and WorldMapHandler and WorldMapHandler.GetGatherTileConfig then
-                        local okGc, gcVal = pcall(WorldMapHandler.GetGatherTileConfig, WorldMapHandler, selResType, math.floor(ptLv), curSchemaSel)
-                        if okGc and (type(gcVal) == "table" or type(gcVal) == "userdata") then
-                            local okM, mv = pcall(function() return gcVal.Max or gcVal.ResCount or gcVal.Amount or gcVal.Capacity end)
-                            if okM and tonumber(mv) and tonumber(mv) > 0 then estRemForClear = tonumber(mv) end
-                        end
-                    end
-                    if estRemForClear <= 0 then
-                        local lvI = math.max(1, math.min(6, math.floor(ptLv)))
-                        local defMaxS = {
-                            [1] = { 42000, 84000, 168000, 315000, 630000, 1260000 },
-                            [2] = { 42000, 84000, 168000, 315000, 630000, 1260000 },
-                            [3] = { 31500, 63000, 126000, 236250, 472500, 945000 },
-                            [4] = { 20000, 40000, 80000,  150000, 300000, 600000 },
-                        }
-                        estRemForClear = (defMaxS[rIdx] or defMaxS[1])[lvI] or 0
-                    end
-                end
-                local reqNodeLoad = (estRemForClear > 0) and math.ceil(estRemForClear * (nodeLoadRatio or 1.0)) or 0
-                local canClear = (maxCarryLoad <= 0) or (reqNodeLoad <= 0) or ((maxCarryLoad + 0.001) >= reqNodeLoad)
                 local cand = {
-                    pt       = pt,
-                    distSq   = distSq,
-                    rawKm    = rawKm,
-                    dispKm   = dispKm,
-                    lv       = math.floor(ptLv),
-                    remain   = remFloor,
-                    resIdx   = rIdx,
-                    canClear = canClear,
+                    pt     = pt,
+                    distSq = distSq,
+                    rawKm  = rawKm,
+                    dispKm = dispKm,
+                    lv     = math.floor(ptLv),
+                    remain = math.floor(rem or 0),
+                    resIdx = rIdx,
                 }
-                allCands[#allCands + 1] = cand
                 if isBetterCand(cand, bestCand) then
                     bestCand = cand
                 end
@@ -2375,24 +2033,6 @@ return function(self, points, lvNum, rIdx)
 
     if not bestCand then
         return nil
-    end
-
-    -- Multi-box deterministic nearby-node partitioning: when BOX_COUNT > 1 and multiple clean nodes
-    -- lie within +4 km of the closest clean node, assign each box its own deterministic slot by BOX_INDEX
-    if boxCount > 1 and #allCands >= 2 then
-        table.sort(allCands, isBetterCand)
-        local anchor = allCands[1]
-        local cluster = { anchor }
-        for ci = 2, #allCands do
-            local cc = allCands[ci]
-            if (cc.canClear == anchor.canClear) and (cc.rawKm <= (anchor.rawKm + 4.0)) then
-                cluster[#cluster + 1] = cc
-            end
-        end
-        if #cluster >= 2 then
-            local slotIdx = (boxIndex % #cluster) + 1
-            bestCand = cluster[slotIdx] or anchor
-        end
     end
 
     self.autoFarmLastKm = bestCand.dispKm
@@ -2568,12 +2208,6 @@ return function(self)
     end
 
     if TutorialMgr and TutorialMgr.IsInFTE and TutorialMgr:IsInFTE() then
-        return
-    end
-
-    if (CarriageHandler and type(CarriageHandler._aoPendingFarmRestore) == "table" and #CarriageHandler._aoPendingFarmRestore > 0)
-       or (cacheDir and Utils and Utils.FileExists and (Utils:FileExists(cacheDir .. "autoorder.on") or Utils:FileExists(cacheDir .. "autoorder_farm_resume.txt"))) then
-        self._barbSteppingActive = false
         return
     end
 
@@ -3319,16 +2953,9 @@ return function(self, rssType, level, key)
     if WorldMapHandler and WorldMapHandler.SetStayAfterBattle then
         WorldMapHandler:SetStayAfterBattle(stayFlag)
     end
-    local troopTag = nil
-    if UIDataWorldMapMgr and UIDataWorldMapMgr.GetCurCreateTroopTag then
-        local okTag, tVal = pcall(UIDataWorldMapMgr.GetCurCreateTroopTag, UIDataWorldMapMgr)
-        if okTag and type(tVal) == "string" and tVal ~= "" then
-            troopTag = tVal
-        end
-    end
     local heroTbl = viceId and { [1] = heroId, [2] = viceId } or { [1] = heroId }
     local dstPos = { x = px, y = py }
-    WorldMgr:DispatchTroopReq(heroTbl, sendUnits, troopTag, dstPos, bestPt.CharId, true)
+    WorldMgr:DispatchTroopReq(heroTbl, sendUnits, nil, dstPos, bestPt.CharId, true)
 
     if GameServerLog then
         local heroTag = viceId and (tostring(heroId) .. "+" .. tostring(viceId)) or tostring(heroId)
@@ -3426,867 +3053,42 @@ end
 """, '@RSH_SelectBestAutoBarbPoint.lua')
     p_barb_select['src'] = rss_src
 
-    p_rss_collect_contested = compile_lua_proto(r"""
-return function(self)
-    local targetCids = {}
-    local destPoints = {}
-    local seenObjs = {}
+    rss_idx_isocc     = len(rss_top['protos']); rss_top['protos'].append(p_rss_isocc)
+    rss_idx_contested = len(rss_top['protos']); rss_top['protos'].append(p_rss_contested)
+    rss_idx_isgath    = len(rss_top['protos']); rss_top['protos'].append(p_rss_isgath)
+    rss_idx_ack       = len(rss_top['protos']); rss_top['protos'].append(p_rss_ack)
+    rss_idx_tick      = len(rss_top['protos']); rss_top['protos'].append(p_rss_tick)
+    rss_idx_handle    = len(rss_top['protos']); rss_top['protos'].append(p_rss_handle)
+    rss_idx_sel       = len(rss_top['protos']); rss_top['protos'].append(p_rss_select)
+    rss_idx_back      = len(rss_top['protos']); rss_top['protos'].append(p_barb_ack)
+    rss_idx_btick     = len(rss_top['protos']); rss_top['protos'].append(p_barb_tick)
+    rss_idx_bhandle   = len(rss_top['protos']); rss_top['protos'].append(p_barb_handle)
+    rss_idx_bsel      = len(rss_top['protos']); rss_top['protos'].append(p_barb_select)
 
-    local zeroBuiltCidStr = nil
-    if WorldMapHandler and WorldMapHandler.BuildCharId then
-        local okZ, zVal = pcall(WorldMapHandler.BuildCharId, WorldMapHandler, 0)
-        if okZ and zVal ~= nil then
-            zeroBuiltCidStr = tostring(zVal)
-        end
-    end
-
-    local function isNonZeroCid(v)
-        if v == nil then return false end
-        local s = tostring(v)
-        if s == "" or s == "0" or s == "0.0" or s == "0_0" then return false end
-        if zeroBuiltCidStr ~= nil and s == zeroBuiltCidStr then return false end
-        if string.match(s, "^0+%.?0*[|_]") then return false end
-        local n = tonumber(v)
-        if n ~= nil and n == 0 then return false end
-        return true
-    end
-
-    local function markCid(v)
-        if isNonZeroCid(v) then
-            targetCids[tostring(v)] = true
-            local numV = tonumber(v)
-            if numV ~= nil and WorldMapHandler and WorldMapHandler.BuildCharId then
-                local okB, bCid = pcall(WorldMapHandler.BuildCharId, WorldMapHandler, numV)
-                if okB and isNonZeroCid(bCid) then
-                    targetCids[tostring(bCid)] = true
-                end
-            end
-        end
-    end
-
-    local rssTypeConst = (message_pb and message_pb.Rss) or (const_pb and const_pb.Rss) or nil
-    local cityTypeConst = (message_pb and message_pb.City) or (const_pb and const_pb.City) or nil
-    local sqTypeConst = (message_pb and message_pb.Square) or (const_pb and const_pb.Square) or nil
-    local idleState = (WorldMapHandler and type(WorldMapHandler.MoveState) == "table" and WorldMapHandler.MoveState.Idle) or nil
-    local moveStateConst = (WorldMapHandler and type(WorldMapHandler.MoveState) == "table" and WorldMapHandler.MoveState.Move) or nil
-
-    local function extractXY(pt)
-        local tp = type(pt)
-        if tp == "table" then
-            return tonumber(pt.x or pt.X or pt[1]), tonumber(pt.y or pt.Y or pt[2])
-        elseif tp == "userdata" then
-            local ok1, wx1, wy1 = pcall(function() return pt.x, pt.y end)
-            if ok1 and tonumber(wx1) and tonumber(wy1) then
-                return tonumber(wx1), tonumber(wy1)
-            end
-            local ok2, wx2, wy2 = pcall(function() return pt.X, pt.Y end)
-            if ok2 and tonumber(wx2) and tonumber(wy2) then
-                return tonumber(wx2), tonumber(wy2)
-            end
-        end
-        return nil, nil
-    end
-
-    local function addDestPos(pt, rSqVal)
-        local wx, wy = extractXY(pt)
-        if wx and wy and (wx ~= 0 or wy ~= 0) then
-            local effRSq = rSqVal or 64
-            if (wx > 1200 or wy > 1200) and effRSq < 1024 then
-                effRSq = 1024
-            end
-            destPoints[#destPoints + 1] = { x = wx, y = wy, rSq = effRSq }
-            if KingdomGroupMgr then
-                if KingdomGroupMgr.ServerToLocalPos then
-                    local okL, lx, ly = pcall(KingdomGroupMgr.ServerToLocalPos, KingdomGroupMgr, wx, wy)
-                    lx = okL and tonumber(lx) or nil
-                    ly = okL and tonumber(ly) or nil
-                    if lx and ly and (lx ~= wx or ly ~= wy) then
-                        local lRSq = rSqVal or 64
-                        if (lx > 1200 or ly > 1200) and lRSq < 1024 then lRSq = 1024 end
-                        destPoints[#destPoints + 1] = { x = lx, y = ly, rSq = lRSq }
-                    end
-                end
-                if KingdomGroupMgr.ServerToLocalPosByServerId and UserHandler and UserHandler.GetServerId then
-                    local okSid, sid = pcall(UserHandler.GetServerId, UserHandler)
-                    if okSid and sid ~= nil then
-                        local okL2, lx2, ly2 = pcall(KingdomGroupMgr.ServerToLocalPosByServerId, KingdomGroupMgr, wx, wy, sid)
-                        lx2 = okL2 and tonumber(lx2) or nil
-                        ly2 = okL2 and tonumber(ly2) or nil
-                        if lx2 and ly2 and (lx2 ~= wx or ly2 ~= wy) then
-                            local l2RSq = rSqVal or 64
-                            if (lx2 > 1200 or ly2 > 1200) and l2RSq < 1024 then l2RSq = 1024 end
-                            destPoints[#destPoints + 1] = { x = lx2, y = ly2, rSq = l2RSq }
-                        end
-                    end
-                end
-            end
-        end
-    end
-
-    -- 0. Include our own in-flight / recently-claimed farm dispatches (prevents self-collision before GetMyTroops updates)
-    local nowMs = (GameTimer and GameTimer.ServerTime and tonumber((GameTimer:ServerTime()))) or 0
-    if self then
-        if self._lastPendingCharId ~= nil and (nowMs <= 0 or (nowMs - (tonumber(self._lastPendingTs) or 0)) < 20000) then
-            markCid(self._lastPendingCharId)
-        end
-        if type(self._farmMarchByHero) == "table" then
-            for _, rec in pairs(self._farmMarchByHero) do
-                if type(rec) == "table" then
-                    markCid(rec.charId)
-                    if rec.x and rec.y and (tonumber(rec.x) ~= 0 or tonumber(rec.y) ~= 0) then
-                        destPoints[#destPoints + 1] = { x = tonumber(rec.x), y = tonumber(rec.y), rSq = 36 }
-                    end
-                end
-            end
-        end
-        if type(self._farmClaimedNodes) == "table" then
-            for ck, cv in pairs(self._farmClaimedNodes) do
-                local expMs = (type(cv) == "table" and tonumber(cv.expMs)) or tonumber(cv) or 0
-                if expMs > nowMs then
-                    markCid(ck)
-                    if type(cv) == "table" and cv.x and cv.y and (tonumber(cv.x) ~= 0 or tonumber(cv.y) ~= 0) then
-                        destPoints[#destPoints + 1] = { x = tonumber(cv.x), y = tonumber(cv.y), rSq = 36 }
-                    end
-                end
-            end
-        end
-    end
-
-    -- Cross-box shared node claims: read BOTH host-aggregated autofarm_peer_claims.txt (always readable
-    -- inside this box's own OpenFilePath save\ folder) AND direct sibling autofarm_claims.txt via ACCOUNTS_DIR
-    if eng and eng.GetCachePath and io and io.open then
-        local rawCDir = eng.GetCachePath()
-        if type(rawCDir) == "string" and rawCDir ~= "" then
-            local normCDir = rawCDir
-            local lastC = string.sub(normCDir, -1)
-            if lastC ~= "/" and lastC ~= "\\" then normCDir = normCDir .. "/" end
-            local mySid = (UserHandler and UserHandler.GetServerId and tonumber((UserHandler:GetServerId()))) or 0
-            local nowSec = (os and os.time and tonumber((os.time()))) or 0
-
-            local function readClaimsFile(fPath)
-                local fPeer = io.open(fPath, "r")
-                if not fPeer then return end
-                for pline in fPeer:lines() do
-                    local sidS, cidS, xS, yS, expS = string.match(pline, "^([^|]*)|([^|]*)|([^|]*)|([^|]*)|([^|]*)$")
-                    if cidS and cidS ~= "" then
-                        local pSid = tonumber(sidS) or 0
-                        local pExp = tonumber(expS) or 0
-                        if (nowSec <= 0 or pExp > nowSec) and (mySid <= 0 or pSid <= 0 or pSid == mySid) then
-                            markCid(cidS)
-                            local ppx = tonumber(xS)
-                            local ppy = tonumber(yS)
-                            if ppx and ppy and (ppx ~= 0 or ppy ~= 0) then
-                                local peerRSq = (ppx > 1200 or ppy > 1200) and 1024 or 36
-                                destPoints[#destPoints + 1] = { x = ppx, y = ppy, rSq = peerRSq }
-                            end
-                        end
-                    end
-                end
-                fPeer:close()
-            end
-
-            -- 1. Host-aggregated peer claims inside this box's own save\ folder
-            readClaimsFile(normCDir .. "autofarm_peer_claims.txt")
-
-            -- 2. Direct sibling box claims (0ms latency when Sandboxie allows host reads)
-            local peerListStr = nil
-            local myBoxName = nil
-            local cfgAccDir = nil
-            local fCfg = io.open(normCDir .. "autofarm_cfg.txt", "r")
-            if fCfg then
-                for line in fCfg:lines() do
-                    local k, v = string.match(line, "^%s*([%w_]+)%s*=%s*(.-)%s*$")
-                    if k == "PEER_BOXES" then peerListStr = v
-                    elseif k == "MY_BOX" then myBoxName = v
-                    elseif k == "ACCOUNTS_DIR" then cfgAccDir = v
-                    end
-                end
-                fCfg:close()
-            end
-            if type(peerListStr) == "string" and peerListStr ~= "" then
-                local accountsDir = nil
-                if type(cfgAccDir) == "string" and cfgAccDir ~= "" then
-                    accountsDir = string.gsub(cfgAccDir, "\\", "/")
-                    if string.sub(accountsDir, -1) ~= "/" then accountsDir = accountsDir .. "/" end
-                else
-                    local fwdDir = string.gsub(normCDir, "\\", "/")
-                    accountsDir = string.match(fwdDir, "^(.+/)[^/]+/[sS][aA][vV][eE]/$")
-                end
-                if accountsDir then
-                    for peer in string.gmatch(peerListStr, "[^,%s]+") do
-                        if peer ~= myBoxName then
-                            readClaimsFile(accountsDir .. peer .. "/save/autofarm_claims.txt")
-                        end
-                    end
-                end
-            end
-        end
-    end
-
-    local function scanChar(ch)
-        if type(ch) ~= "table" or seenObjs[ch] then return end
-        seenObjs[ch] = true
-        if ch.isFakeTroop == true then return end
-        -- Skip resource nodes and cities themselves
-        if ch.rss ~= nil or (rssTypeConst ~= nil and ch.charType == rssTypeConst) then return end
-        if ch.city ~= nil or (cityTypeConst ~= nil and ch.charType == cityTypeConst) then return end
-
-        -- 1. Explicit target CharIds & target positions on any visible troop/march (enemy, neutral, ally, or self)
-        if type(ch.moveTarget) == "table" then
-            markCid(ch.moveTarget.charId)
-            markCid(ch.moveTarget.CharId)
-            addDestPos(ch.moveTarget.pos or ch.moveTarget.Pos, 64)
-        end
-        if type(ch.target) == "table" then
-            markCid(ch.target.charId)
-            markCid(ch.target.CharId)
-            addDestPos(ch.target.pos or ch.target.Pos, 64)
-        end
-        if type(ch.carrier) == "table" then
-            markCid(ch.carrier.charId)
-            markCid(ch.carrier.CharId)
-        end
-        markCid(ch.targetId)
-        markCid(ch.TargetId)
-        addDestPos(ch.targetPos or ch.TargetPos or ch.dstPos or ch.DstPos, 64)
-
-        -- 2. Path destination of moving/pathed troops (supports both {X, Y} array and {x=X, y=Y} table)
-        local ms = ch.moveState
-        local isMoving = ((tonumber(ch.moveId) or 0) > 0)
-            or (moveStateConst ~= nil and ms ~= nil and ms == moveStateConst)
-            or (idleState ~= nil and ms ~= nil and ms ~= idleState)
-            or (ms == 1)
-            or ((tonumber(ch.speed) or 0) > 0)
-
-        if type(ch.path) == "table" and #ch.path > 0 and (isMoving or #ch.path >= 2) then
-            addDestPos(ch.path[#ch.path], 64)
-        elseif ch.id ~= nil and WorldMapHandler and WorldMapHandler.GetCharPath then
-            local okCp, cp = pcall(WorldMapHandler.GetCharPath, WorldMapHandler, ch.id)
-            if okCp and type(cp) == "table" and #cp > 0 and (isMoving or #cp >= 2) then
-                addDestPos(cp[#cp], 64)
-            end
-        end
-        if ch.troop ~= nil or ch.isFighting == true or (sqTypeConst ~= nil and ch.charType == sqTypeConst) then
-            -- Any visible troop (stationary, fighting, or arriving) right on top of a resource node (includes KvK ServerToLocalPos)
-            addDestPos(ch.pos, 25)
-        end
-    end
-
-    if WorldMapHandler and WorldMapHandler.GetAllChar then
-        local okC, allChars = pcall(WorldMapHandler.GetAllChar, WorldMapHandler)
-        if okC and type(allChars) == "table" then
-            for _, ch in pairs(allChars) do
-                scanChar(ch)
-            end
-        end
-    elseif WorldMapData and type(WorldMapData.chars) == "table" then
-        for _, ch in pairs(WorldMapData.chars) do
-            scanChar(ch)
-        end
-    end
-
-    if WorldMapHandler and WorldMapHandler.GetAllTroopIdList and WorldMapHandler.GetChar then
-        local okT, tIds = pcall(WorldMapHandler.GetAllTroopIdList, WorldMapHandler)
-        if okT and type(tIds) == "table" then
-            for _, tid in pairs(tIds) do
-                local ch = WorldMapHandler:GetChar(tid)
-                if type(ch) == "table" then
-                    scanChar(ch)
-                end
-            end
-        end
-    end
-
-    if WorldMapHandler and WorldMapHandler.GetMyTroops then
-        local okM, myTroops = pcall(WorldMapHandler.GetMyTroops, WorldMapHandler)
-        if okM and type(myTroops) == "table" then
-            for _, ch in pairs(myTroops) do
-                scanChar(ch)
-            end
-        end
-    end
-
-    return targetCids, destPoints
-end
-""", '@RSH_CollectContestedFarmTargets.lua')
-    p_rss_collect_contested['src'] = rss_src
-
-    p_rss_is_contested = compile_lua_proto(r"""
-return function(self, charId, px, py, nodeObj, contestedCids, destPoints)
-    local cidStr = (charId ~= nil) and tostring(charId) or ""
-    if nodeObj == nil and charId ~= nil and WorldMapHandler and WorldMapHandler.GetChar then
-        nodeObj = WorldMapHandler:GetChar(charId)
-    end
-
-    -- 1. Check direct occupancy on nodeObj and nodeObj.rss (real RoK _BuildRss fields + legacy mock fields)
-    if type(nodeObj) == "table" then
-        if (tonumber(nodeObj.playerId) or tonumber(nodeObj.PlayerId) or 0) > 0 then
-            return true, "node_player"
-        end
-        if nodeObj.isFighting == true or nodeObj.IsFighting == true then
-            return true, "node_fighting"
-        end
-        if (tonumber(nodeObj.troopCount) or 0) > 0 then
-            return true, "node_troop_count"
-        end
-        if type(nodeObj.troop) == "table" and next(nodeObj.troop) ~= nil then
-            return true, "node_troop"
-        end
-        if type(nodeObj.troops) == "table" and next(nodeObj.troops) ~= nil then
-            return true, "node_troops"
-        end
-        if nodeObj.sightType ~= nil and AsBattleFieldData and type(AsBattleFieldData.SightType) == "table"
-            and nodeObj.sightType == AsBattleFieldData.SightType.OccupiedRss then
-            return true, "simple_occupied"
-        end
-        local r = nodeObj.rss
-        if type(r) == "table" then
-            if (tonumber(r.playerId) or tonumber(r.PlayerId) or 0) > 0 then
-                return true, "rss_player"
-            end
-            if (type(r.player_name) == "string" and r.player_name ~= "")
-                or (type(r.Name) == "string" and r.Name ~= "") then
-                return true, "rss_player_name"
-            end
-            if (tonumber(r.troopId) or 0) > 0 then
-                return true, "rss_troop_id"
-            end
-            if type(r.rss_troops) == "table" and next(r.rss_troops) ~= nil then
-                return true, "rss_troops"
-            end
-            if type(r.Troops) == "table" and next(r.Troops) ~= nil then
-                return true, "rss_Troops"
-            end
-            if type(r.troop) == "table" and next(r.troop) ~= nil then
-                return true, "rss_troop"
-            end
-            if r.isFighting == true or r.IsFighting == true then
-                return true, "rss_fighting"
-            end
-            if (tonumber(r.speed) or tonumber(r.Speed) or 0) > 0 then
-                return true, "rss_speed"
-            end
-            if (tonumber(r.end_time) or tonumber(r.EndTime) or 0) > 0 then
-                return true, "rss_end_time"
-            end
-            if r.captain ~= nil then
-                return true, "rss_captain"
-            end
-        end
-    end
-
-    -- 2. Check incoming troops/marches (enemy, neutral, ally, or self) targeting this node or marching to its coords
-    if contestedCids == nil and self and self.CollectContestedFarmTargets then
-        contestedCids, destPoints = self:CollectContestedFarmTargets()
-    end
-    if cidStr ~= "" and type(contestedCids) == "table" and contestedCids[cidStr] then
-        return true, "incoming_target"
-    end
-    local nx = tonumber(px)
-    local ny = tonumber(py)
-    if (not nx or not ny) and type(nodeObj) == "table" and nodeObj.pos ~= nil then
-        local tpPos = type(nodeObj.pos)
-        if tpPos == "table" then
-            nx = tonumber(nodeObj.pos.x or nodeObj.pos.X)
-            ny = tonumber(nodeObj.pos.y or nodeObj.pos.Y)
-        elseif tpPos == "userdata" then
-            local okP, pxu, pyu = pcall(function() return nodeObj.pos.x, nodeObj.pos.y end)
-            if okP then nx = tonumber(pxu); ny = tonumber(pyu) end
-        end
-    end
-    if nx and ny and type(destPoints) == "table" then
-        for i = 1, #destPoints do
-            local dp = destPoints[i]
-            local ddx = dp.x - nx
-            local ddy = dp.y - ny
-            if (ddx * ddx + ddy * ddy) <= (dp.rSq or 25) then
-                return true, "incoming_march_pos"
-            end
-        end
-    end
-
-    return false, nil
-end
-""", '@RSH_IsFarmNodeContested.lua')
-    p_rss_is_contested['src'] = rss_src
-
-    p_rss_calc_units = compile_lua_proto(r"""
-return function(self, heroId, heroCap, openSlots, rssType, rIdx, lvNum, nodeRem, nodeObj, isAllianceMine)
-    local rawUnits = TrainingHandler and TrainingHandler.GetAllUnit and TrainingHandler:GetAllUnit()
-    if type(rawUnits) ~= "table" or #rawUnits == 0 then
-        return nil, 0, 0
-    end
-
-    local function isObj(v)
-        local tv = type(v)
-        return tv == "table" or tv == "userdata"
-    end
-    local function readField(obj, key)
-        if not isObj(obj) then return nil end
-        if type(obj) == "table" then return obj[key] end
-        local ok, val = pcall(function() return obj[key] end)
-        return ok and val or nil
-    end
-
-    -- 1. Resolve resource load ratio & remaining amount (matches real RoK UIObjectSendTroopsMain)
-    local curSchema = (WorldMapHandler and WorldMapHandler.GetCurSchema and WorldMapHandler:GetCurSchema()) or 0
-    local gCfg = nil
-    if WorldMapHandler and WorldMapHandler.GetGatherTileConfig then
-        local okG, cfgVal = pcall(WorldMapHandler.GetGatherTileConfig, WorldMapHandler, rssType, lvNum or 1, curSchema)
-        if okG and isObj(cfgVal) then
-            gCfg = cfgVal
-        end
-    end
-    local loadRatio = nil
-    if type(nodeObj) == "table" and type(nodeObj.rss) == "table" and tonumber(nodeObj.rss.loadRatio) and tonumber(nodeObj.rss.loadRatio) > 0 then
-        loadRatio = tonumber(nodeObj.rss.loadRatio)
-    end
-    if (not loadRatio or loadRatio <= 0) and WorldMapHandler and WorldMapHandler.GetRssLoadRatio then
-        local okR, rVal = pcall(WorldMapHandler.GetRssLoadRatio, WorldMapHandler, rssType, lvNum or 1, curSchema)
-        if okR and tonumber(rVal) and tonumber(rVal) > 0 then
-            loadRatio = tonumber(rVal)
-        end
-    end
-    if (not loadRatio or loadRatio <= 0) and gCfg then
-        local cfgLr = tonumber(readField(gCfg, "LoadRaito")) or tonumber(readField(gCfg, "LoadRatio"))
-        if cfgLr and cfgLr > 0 then
-            loadRatio = cfgLr
-        end
-    end
-    if not loadRatio or loadRatio <= 0 then
-        local defRatios = { [1] = 1.0, [2] = 1.0, [3] = 1.4, [4] = 2.0 }
-        loadRatio = defRatios[rIdx] or 1.0
-    end
-
-    local effRem = tonumber(nodeRem) or 0
-    if effRem <= 0 and type(nodeObj) == "table" then
-        if type(nodeObj.RssInfo) == "table" and tonumber(nodeObj.RssInfo.Remain) and tonumber(nodeObj.RssInfo.Remain) > 0 then
-            effRem = tonumber(nodeObj.RssInfo.Remain)
-        elseif type(nodeObj.rss) == "table" then
-            effRem = tonumber(nodeObj.rss.remain) or tonumber(nodeObj.rss.max) or 0
-        end
-    end
-    if effRem <= 0 and gCfg then
-        effRem = tonumber(readField(gCfg, "Max"))
-            or tonumber(readField(gCfg, "ResCount"))
-            or tonumber(readField(gCfg, "Amount"))
-            or tonumber(readField(gCfg, "Capacity"))
-            or 0
-    end
-    if effRem <= 0 and lvNum then
-        local lvI = math.max(1, math.min(6, math.floor(tonumber(lvNum) or 1)))
-        local defMax = {
-            [1] = { 42000, 84000, 168000, 315000, 630000, 1260000 },
-            [2] = { 42000, 84000, 168000, 315000, 630000, 1260000 },
-            [3] = { 31500, 63000, 126000, 236250, 472500, 945000 },
-            [4] = { 20000, 40000, 80000,  150000, 300000, 600000 },
-        }
-        local row = defMax[rIdx] or defMax[1]
-        effRem = row[lvI] or 0
-    end
-
-    -- 2. Compute real RoK Troop Load Buff (BuffHandler "Troops_Load" + HeroHandler buff 8000)
-    local loadBuff = 0
-    if BuffHandler and BuffHandler.GetBuffValueByKey then
-        local okB, bVal = pcall(BuffHandler.GetBuffValueByKey, BuffHandler, "Troops_Load")
-        if okB and tonumber(bVal) and tonumber(bVal) > 0 then
-            loadBuff = loadBuff + tonumber(bVal)
-        end
-    end
-    if heroId and HeroHandler and HeroHandler.GetHeroBuffValue then
-        local okH, hVal = pcall(HeroHandler.GetHeroBuffValue, HeroHandler, heroId, nil, 8000)
-        if okH and tonumber(hVal) and tonumber(hVal) > 0 then
-            loadBuff = loadBuff + tonumber(hVal)
-        end
-    end
-    if loadBuff < 0 then loadBuff = 0 end
-    if loadBuff > 10.0 then loadBuff = 10.0 end
-    local loadMult = 1.0 + loadBuff
-
-    -- 3. Collect all idle units with REAL uData.Load (supports BOTH table and Unity/Tolua userdata!)
-    local uCands = {}
-    local totalIdle = 0
-    local siegeBld = const_pb and const_pb.SiegeWorkshop or nil
-    local siegeType = (type(UnitType) == "table" and tonumber(UnitType.Siege))
-        or (TrainingHandler and type(TrainingHandler.UnitType) == "table" and tonumber(TrainingHandler.UnitType.Siege))
-        or 4
-    local sFb = { [1] = 20, [2] = 24, [3] = 28, [4] = 32, [5] = 38 }
-    local oFb = { [1] = 10, [2] = 12, [3] = 14, [4] = 16, [5] = 19 }
-    for i = 1, #rawUnits do
-        local u = rawUnits[i]
-        if type(u) == "table" and u.unitId then
-            local uc = math.floor(tonumber(u.unitCount) or 0)
-            if uc > 0 then
-                local uData = TrainingHandler.GetUnitData and TrainingHandler:GetUnitData(u.unitId) or nil
-                local isSiege = false
-                local tier = 1
-                local bLd = nil
-                if isObj(uData) then
-                    local uType = tonumber(readField(uData, "Type"))
-                    local uBld  = readField(uData, "BuildingType")
-                    isSiege = ((siegeBld ~= nil and uBld == siegeBld)
-                        or (uType ~= nil and (uType == siegeType or uType == 4)))
-                    tier = math.max(1, math.floor(tonumber(readField(uData, "Tier")) or 1))
-                    local rawLd = tonumber(readField(uData, "Load"))
-                    if rawLd and rawLd > 0 then
-                        bLd = rawLd
-                    end
-                end
-                if (not bLd or bLd <= 0) and TrainingHandler.GetUnitLoad then
-                    local okL, lv = pcall(TrainingHandler.GetUnitLoad, TrainingHandler, u.unitId)
-                    if okL and tonumber(lv) and tonumber(lv) > 0 then
-                        bLd = tonumber(lv)
-                    end
-                end
-                if not bLd or bLd <= 0 then
-                    bLd = isSiege and (sFb[tier] or 20) or (oFb[tier] or 10)
-                end
-                local uLoad = bLd * loadMult
-                totalIdle = totalIdle + uc
-                uCands[#uCands + 1] = {
-                    unitId    = u.unitId,
-                    unitCount = uc,
-                    unitLoad  = uLoad,
-                    isSiege   = isSiege,
-                    tier      = tier,
-                }
-            end
-        end
-    end
-    if totalIdle <= 0 or #uCands == 0 then
-        return nil, 0, 0
-    end
-
-    -- 4. Prioritize Siege (highest load capacity) FIRST, then highest unitLoad, then highest tier
-    if #uCands > 1 then
-        table.sort(uCands, function(a, b)
-            if a.isSiege ~= b.isSiege then return a.isSiege end
-            if a.unitLoad ~= b.unitLoad then return a.unitLoad > b.unitLoad end
-            if a.tier ~= b.tier then return a.tier > b.tier end
-            return (tonumber(a.unitId) or 0) < (tonumber(b.unitId) or 0)
-        end)
-    end
-
-    -- 5. Allocate exact units needed to CLEAR the full node load (never split by openSlots on normal nodes; only split on huge shared Alliance Mines or unknown remain)
-    local effSlots = math.max(1, tonumber(openSlots) or 1)
-    local slotCap = tonumber(heroCap) or 10000
-    if slotCap <= 0 then slotCap = 10000 end
-    local reqLoad = (effRem > 0) and math.ceil(effRem * loadRatio) or 0
-    if (isAllianceMine == true or reqLoad <= 0) and effSlots >= 2 and totalIdle < (slotCap * effSlots) then
-        slotCap = math.min(slotCap, math.max(1, math.ceil(totalIdle / effSlots)))
-    end
-    local sendUnits = {}
-    local accUnits = 0
-    local accLoad = 0
-    for i = 1, #uCands do
-        local uc = uCands[i]
-        local capLeft = slotCap - accUnits
-        if capLeft <= 0 then break end
-        if reqLoad > 0 and accLoad >= reqLoad then break end
-        local take = math.min(uc.unitCount, capLeft)
-        if reqLoad > 0 then
-            local remLoad = reqLoad - accLoad
-            local needU = math.ceil(remLoad / uc.unitLoad)
-            if needU < take then take = needU end
-        end
-        if take > 0 then
-            sendUnits[#sendUnits + 1] = { unitId = uc.unitId, unitCount = take }
-            accUnits = accUnits + take
-            accLoad = accLoad + (take * uc.unitLoad)
-        end
-    end
-    return sendUnits, accUnits, accLoad
-end
-""", '@RSH_CalcAutoFarmUnits.lua')
-    p_rss_calc_units['src'] = rss_src
-
-    p_rss_sync_claims = compile_lua_proto(r"""
-return function(self, cacheDir, nowMs)
-    if not self or type(cacheDir) ~= "string" or cacheDir == "" or not io or not io.open then
-        return
-    end
-    local cDir = cacheDir
-    local lastCh = string.sub(cDir, -1)
-    if lastCh ~= "/" and lastCh ~= "\\" then cDir = cDir .. "/" end
-    local curMs = tonumber(nowMs) or (GameTimer and GameTimer.ServerTime and tonumber((GameTimer:ServerTime()))) or 0
-    local nowSec = (os and os.time and tonumber((os.time()))) or 0
-    local mySid = (UserHandler and UserHandler.GetServerId and tonumber((UserHandler:GetServerId()))) or 0
-    local lines = {}
-    local seen = {}
-    if type(self._farmClaimedNodes) == "table" then
-        for ck, cv in pairs(self._farmClaimedNodes) do
-            local expMs = (type(cv) == "table" and tonumber(cv.expMs)) or tonumber(cv) or 0
-            if expMs > curMs then
-                local cidS = tostring(ck)
-                if cidS ~= "" and not seen[cidS] then
-                    seen[cidS] = true
-                    local cx = (type(cv) == "table" and tonumber(cv.x)) or 0
-                    local cy = (type(cv) == "table" and tonumber(cv.y)) or 0
-                    local ttlSec = math.max(15, math.floor((expMs - curMs) / 1000))
-                    local expSec = (nowSec > 0) and (nowSec + ttlSec) or 9999999999
-                    lines[#lines + 1] = tostring(mySid) .. "|" .. cidS .. "|" .. tostring(math.floor(cx)) .. "|" .. tostring(math.floor(cy)) .. "|" .. tostring(expSec)
-                end
-            end
-        end
-    end
-    if WorldMapHandler and WorldMapHandler.GetMyTroops then
-        local okM, myT = pcall(WorldMapHandler.GetMyTroops, WorldMapHandler)
-        if okM and type(myT) == "table" then
-            local expAct = (nowSec > 0) and (nowSec + 180) or 9999999999
-            for _, v in pairs(myT) do
-                if type(v) == "table" and not v.isFakeTroop then
-                    local tCid = (type(v.moveTarget) == "table" and v.moveTarget.charId) or v.charId or nil
-                    local tCidS = (tCid ~= nil) and tostring(tCid) or ""
-                    if tCidS ~= "" and tCidS ~= "0" and tCidS ~= "0.0" and not string.match(tCidS, "^0+%.?0*[|_]") and not seen[tCidS] then
-                        local nObj = WorldMapHandler.GetChar and WorldMapHandler:GetChar(tCid) or nil
-                        if type(nObj) == "table" and nObj.rss ~= nil then
-                            seen[tCidS] = true
-                            local nx = (type(nObj.pos) == "table" and tonumber(nObj.pos.x)) or 0
-                            local ny = (type(nObj.pos) == "table" and tonumber(nObj.pos.y)) or 0
-                            lines[#lines + 1] = tostring(mySid) .. "|" .. tCidS .. "|" .. tostring(math.floor(nx)) .. "|" .. tostring(math.floor(ny)) .. "|" .. tostring(expAct)
-                        end
-                    end
-                end
-            end
-        end
-    end
-    local f = io.open(cDir .. "autofarm_claims.txt", "w")
-    if f then
-        for i = 1, #lines do
-            f:write(lines[i] .. "\n")
-        end
-        f:close()
-    end
-    return "claims_synced_ok_even_pad000001_pad000002"
-end
-""", '@RSH_SyncAutoFarmClaimsFile.lua')
-    p_rss_sync_claims['src'] = rss_src
-
-    p_rss_midmarch_guard = compile_lua_proto(r"""
-return function(self, nowMs)
-    if not self or not WorldMapHandler or not WorldMapHandler.GetMyTroops or not WorldMgr or not WorldMgr.ReceiveTroopReq then
-        return 0
-    end
-    local curMs = tonumber(nowMs) or (GameTimer and GameTimer.ServerTime and tonumber((GameTimer:ServerTime()))) or 0
-    local myPid = (UserHandler and UserHandler.GetPlayerId and tonumber((UserHandler:GetPlayerId()))) or 0
-    local myAid = (UserHandler and UserHandler.GetAllianceId and tonumber((UserHandler:GetAllianceId()))) or 0
-    local rssTypeConst = (message_pb and message_pb.Rss) or (const_pb and const_pb.Rss) or nil
-    local cityTypeConst = (message_pb and message_pb.City) or (const_pb and const_pb.City) or nil
-    local moveStateConst = (WorldMapHandler and type(WorldMapHandler.MoveState) == "table" and WorldMapHandler.MoveState.Move) or nil
-    local idleState = (WorldMapHandler and type(WorldMapHandler.MoveState) == "table" and WorldMapHandler.MoveState.Idle) or nil
-    if type(self._farmRecallCooldown) ~= "table" then self._farmRecallCooldown = {} end
-
-    local function extractXY(pt)
-        local tp = type(pt)
-        if tp == "table" then
-            return tonumber(pt.x or pt.X or pt[1]), tonumber(pt.y or pt.Y or pt[2])
-        elseif tp == "userdata" then
-            local ok1, wx1, wy1 = pcall(function() return pt.x, pt.y end)
-            if ok1 and tonumber(wx1) and tonumber(wy1) then return tonumber(wx1), tonumber(wy1) end
-            local ok2, wx2, wy2 = pcall(function() return pt.X, pt.Y end)
-            if ok2 and tonumber(wx2) and tonumber(wy2) then return tonumber(wx2), tonumber(wy2) end
-        end
-        return nil, nil
-    end
-
-    local okM, myTroops = pcall(WorldMapHandler.GetMyTroops, WorldMapHandler)
-    if not okM or type(myTroops) ~= "table" then return 0 end
-
-    local myCharIds = {}
-    local myMoving = {}
-    for _, v in pairs(myTroops) do
-        if type(v) == "table" and not v.isFakeTroop then
-            if v.id ~= nil then myCharIds[tostring(v.id)] = true end
-            local tr = v.troop
-            local tid = (type(tr) == "table" and tr.troopId) or nil
-            local ms = v.moveState
-            local isMoving = ((tonumber(v.moveId) or 0) > 0)
-                or (moveStateConst ~= nil and ms ~= nil and ms == moveStateConst)
-                or (idleState ~= nil and ms ~= nil and ms ~= idleState)
-                or (ms == 1)
-                or ((tonumber(v.speed) or 0) > 0)
-            local mt = type(v.moveTarget) == "table" and v.moveTarget.charId or nil
-            local mtStr = (mt ~= nil) and tostring(mt) or ""
-            if tid and isMoving and mtStr ~= "" and mtStr ~= "0" and mtStr ~= "0.0" and not string.match(mtStr, "^0+%.?0*[|_]") then
-                local nodeObj = WorldMapHandler.GetChar and WorldMapHandler:GetChar(mt) or nil
-                local isRssTarget = (type(nodeObj) == "table" and (nodeObj.rss ~= nil or (rssTypeConst ~= nil and nodeObj.charType == rssTypeConst)))
-                if (not isRssTarget) and type(self._farmClaimedNodes) == "table" and self._farmClaimedNodes[mtStr] ~= nil then
-                    isRssTarget = true
-                end
-                if isRssTarget and ((tonumber(self._farmRecallCooldown[tid]) or 0) <= curMs) then
-                    local nx, ny = nil, nil
-                    if type(nodeObj) == "table" then
-                        nx, ny = extractXY(nodeObj.pos)
-                    end
-                    if (not nx or not ny) and type(self._farmClaimedNodes) == "table" and type(self._farmClaimedNodes[mtStr]) == "table" then
-                        nx = tonumber(self._farmClaimedNodes[mtStr].x)
-                        ny = tonumber(self._farmClaimedNodes[mtStr].y)
-                    end
-                    local mx, my = extractXY(v.pos)
-                    myMoving[#myMoving + 1] = {
-                        ch = v,
-                        troopId = tid,
-                        targetCid = mt,
-                        targetCidStr = mtStr,
-                        nodeObj = nodeObj,
-                        nx = nx,
-                        ny = ny,
-                        mx = mx,
-                        my = my,
-                    }
-                end
-            end
-        end
-    end
-    if #myMoving == 0 then return 0 end
-
-    local allChars = nil
-    if WorldMapHandler.GetAllChar then
-        local okA, ac = pcall(WorldMapHandler.GetAllChar, WorldMapHandler)
-        if okA and type(ac) == "table" then allChars = ac end
-    end
-
-    local recalled = 0
-    for i = 1, #myMoving do
-        local m = myMoving[i]
-        local shouldRecall = false
-        local reason = ""
-
-        -- 1. Target node already occupied by another player!
-        if type(m.nodeObj) == "table" then
-            local rss = type(m.nodeObj.rss) == "table" and m.nodeObj.rss or nil
-            local occPid = (rss and tonumber(rss.playerId)) or tonumber(m.nodeObj.playerId) or 0
-            if occPid > 0 and (myPid <= 0 or occPid ~= myPid) then
-                shouldRecall = true
-                reason = "OCCUPIED"
-            elseif rss and type(rss.rss_troops) == "table" then
-                for _, rt in pairs(rss.rss_troops) do
-                    if type(rt) == "table" then
-                        local rPid = tonumber(rt.playerId or rt.PlayerId) or 0
-                        if rPid > 0 and (myPid <= 0 or rPid ~= myPid) then
-                            shouldRecall = true
-                            reason = "OCCUPIED_TROOP"
-                            break
-                        end
-                    end
-                end
-            end
-        end
-
-        -- 2. Another player's march is converging on the same node!
-        if (not shouldRecall) and type(allChars) == "table" then
-            local rSqLim = (m.nx and m.ny and (m.nx > 1200 or m.ny > 1200)) and 1024 or 64
-            local myDistSq = (m.mx and m.my and m.nx and m.ny) and ((m.mx - m.nx) * (m.mx - m.nx) + (m.my - m.ny) * (m.my - m.ny)) or nil
-            for _, other in pairs(allChars) do
-                if type(other) == "table" and not other.isFakeTroop and other ~= m.ch then
-                    local oIdStr = (other.id ~= nil) and tostring(other.id) or ""
-                    local isOwn = (oIdStr ~= "" and myCharIds[oIdStr] == true)
-                    local oPid = tonumber(other.playerId or (type(other.troop) == "table" and other.troop.playerId)) or 0
-                    if (not isOwn) and (myPid <= 0 or oPid <= 0 or oPid ~= myPid)
-                        and other.rss == nil and (rssTypeConst == nil or other.charType ~= rssTypeConst)
-                        and other.city == nil and (cityTypeConst == nil or other.charType ~= cityTypeConst) then
-                        local sameTarget = false
-                        local omt = type(other.moveTarget) == "table" and other.moveTarget.charId or nil
-                        if omt ~= nil and tostring(omt) == m.targetCidStr then
-                            sameTarget = true
-                        end
-                        if (not sameTarget) and m.nx and m.ny then
-                            local opath = other.path
-                            if (type(opath) ~= "table" or #opath == 0) and other.id ~= nil and WorldMapHandler.GetCharPath then
-                                local okCp, cp = pcall(WorldMapHandler.GetCharPath, WorldMapHandler, other.id)
-                                if okCp and type(cp) == "table" then opath = cp end
-                            end
-                            if type(opath) == "table" and #opath > 0 then
-                                local dx2, dy2 = extractXY(opath[#opath])
-                                if dx2 and dy2 then
-                                    local dSq = (dx2 - m.nx) * (dx2 - m.nx) + (dy2 - m.ny) * (dy2 - m.ny)
-                                    if dSq <= rSqLim then sameTarget = true end
-                                end
-                            end
-                        end
-                        if sameTarget then
-                            local oAid = tonumber(other.allianceId or (type(other.troop) == "table" and other.troop.allianceId)) or 0
-                            local isEnemy = (myAid <= 0) or (oAid <= 0) or (oAid ~= myAid)
-                            if isEnemy then
-                                shouldRecall = true
-                                reason = "ENEMY_CONVERGE"
-                                break
-                            else
-                                local ox, oy = extractXY(other.pos)
-                                local oDistSq = (ox and oy and m.nx and m.ny) and ((ox - m.nx) * (ox - m.nx) + (oy - m.ny) * (oy - m.ny)) or nil
-                                if (myDistSq ~= nil and oDistSq ~= nil and myDistSq > oDistSq)
-                                    or (myDistSq ~= nil and oDistSq ~= nil and myDistSq == oDistSq and myPid > oPid)
-                                    or (myDistSq == nil) then
-                                    shouldRecall = true
-                                    reason = "ALLY_CLOSER"
-                                    break
-                                end
-                            end
-                        end
-                    end
-                end
-            end
-        end
-
-        if shouldRecall then
-            self._farmRecallCooldown[m.troopId] = curMs + 10000
-            if type(self._farmBadNodes) ~= "table" then self._farmBadNodes = {} end
-            self._farmBadNodes[m.targetCidStr] = curMs + 300000
-            if type(self._farmClaimedNodes) == "table" then
-                self._farmClaimedNodes[m.targetCidStr] = nil
-            end
-            pcall(WorldMgr.ReceiveTroopReq, WorldMgr, m.troopId)
-            if self.SyncAutoFarmClaimsFile then
-                local cDirR = (eng and eng.GetCachePath and eng.GetCachePath()) or nil
-                pcall(self.SyncAutoFarmClaimsFile, self, cDirR, curMs)
-            end
-            if GameServerLog then
-                GameServerLog("AutoFogFarm", "RECALL_" .. reason, tostring(m.troopId), m.targetCidStr)
-            end
-            recalled = recalled + 1
-        end
-    end
-    return recalled
-end
-""", '@RSH_CheckMidMarchFarmCollisions.lua')
-    p_rss_midmarch_guard['src'] = rss_src
-
-    rss_idx_isgath  = len(rss_top['protos']); rss_top['protos'].append(p_rss_isgath)
-    rss_idx_ack     = len(rss_top['protos']); rss_top['protos'].append(p_rss_ack)
-    rss_idx_tick    = len(rss_top['protos']); rss_top['protos'].append(p_rss_tick)
-    rss_idx_handle  = len(rss_top['protos']); rss_top['protos'].append(p_rss_handle)
-    rss_idx_sel     = len(rss_top['protos']); rss_top['protos'].append(p_rss_select)
-    rss_idx_back    = len(rss_top['protos']); rss_top['protos'].append(p_barb_ack)
-    rss_idx_btick   = len(rss_top['protos']); rss_top['protos'].append(p_barb_tick)
-    rss_idx_bhandle = len(rss_top['protos']); rss_top['protos'].append(p_barb_handle)
-    rss_idx_bsel    = len(rss_top['protos']); rss_top['protos'].append(p_barb_select)
-    rss_idx_ccont   = len(rss_top['protos']); rss_top['protos'].append(p_rss_collect_contested)
-    rss_idx_iscont  = len(rss_top['protos']); rss_top['protos'].append(p_rss_is_contested)
-    rss_idx_calcu   = len(rss_top['protos']); rss_top['protos'].append(p_rss_calc_units)
-    rss_idx_sclaim  = len(rss_top['protos']); rss_top['protos'].append(p_rss_sync_claims)
-    rss_idx_midgrd  = len(rss_top['protos']); rss_top['protos'].append(p_rss_midmarch_guard)
-
-    k_rss_self    = add_const(rss_top, 'RssSearchHandler')
-    k_rss_isgath  = add_const(rss_top, 'IsGatheringHero')
-    k_rss_ack     = add_const(rss_top, 'OnAutoFarmDispatchAck')
-    k_rss_tick    = add_const(rss_top, 'AutoFarmTick')
-    k_rss_handle  = add_const(rss_top, 'HandleAutoFarmSearchResult')
-    k_rss_sel     = add_const(rss_top, 'SelectBestAutoFarmPoint')
-    k_barb_ack    = add_const(rss_top, 'OnAutoBarbDispatchAck')
-    k_barb_tick   = add_const(rss_top, 'AutoBarbTick')
-    k_barb_handle = add_const(rss_top, 'HandleAutoBarbSearchResult')
-    k_barb_sel    = add_const(rss_top, 'SelectBestAutoBarbPoint')
-    k_rss_ccont   = add_const(rss_top, 'CollectContestedFarmTargets')
-    k_rss_iscont  = add_const(rss_top, 'IsFarmNodeContested')
-    k_rss_calcu   = add_const(rss_top, 'CalcAutoFarmUnits')
-    k_rss_sclaim  = add_const(rss_top, 'SyncAutoFarmClaimsFile')
-    k_rss_midgrd  = add_const(rss_top, 'CheckMidMarchFarmCollisions')
+    k_rss_self      = add_const(rss_top, 'RssSearchHandler')
+    k_rss_isocc     = add_const(rss_top, 'IsAutoFarmNodeOccupied')
+    k_rss_contested = add_const(rss_top, 'GetContestedFarmTargets')
+    k_rss_isgath    = add_const(rss_top, 'IsGatheringHero')
+    k_rss_ack       = add_const(rss_top, 'OnAutoFarmDispatchAck')
+    k_rss_tick      = add_const(rss_top, 'AutoFarmTick')
+    k_rss_handle    = add_const(rss_top, 'HandleAutoFarmSearchResult')
+    k_rss_sel       = add_const(rss_top, 'SelectBestAutoFarmPoint')
+    k_barb_ack      = add_const(rss_top, 'OnAutoBarbDispatchAck')
+    k_barb_tick     = add_const(rss_top, 'AutoBarbTick')
+    k_barb_handle   = add_const(rss_top, 'HandleAutoBarbSearchResult')
+    k_barb_sel      = add_const(rss_top, 'SelectBestAutoBarbPoint')
 
     rss_base_code  = rss_top['code'][:-1]
     rss_base_lines = rss_top['lines'][:-1]
     rss_last_ln    = rss_top['lines'][-1]
     rss_tail = [
         ABx('GETGLOBAL', 1, k_rss_self),
+        ABx('LOADK',     2, k_rss_isocc),
+        ABx('CLOSURE',   3, rss_idx_isocc),
+        ABC('SETTABLE',  1, 2, 3),
+        ABx('LOADK',     2, k_rss_contested),
+        ABx('CLOSURE',   3, rss_idx_contested),
+        ABC('SETTABLE',  1, 2, 3),
         ABx('LOADK',     2, k_rss_isgath),
         ABx('CLOSURE',   3, rss_idx_isgath),
         ABC('SETTABLE',  1, 2, 3),
@@ -4314,21 +3116,6 @@ end
         ABx('LOADK',     2, k_barb_sel),
         ABx('CLOSURE',   3, rss_idx_bsel),
         ABC('SETTABLE',  1, 2, 3),
-        ABx('LOADK',     2, k_rss_ccont),
-        ABx('CLOSURE',   3, rss_idx_ccont),
-        ABC('SETTABLE',  1, 2, 3),
-        ABx('LOADK',     2, k_rss_iscont),
-        ABx('CLOSURE',   3, rss_idx_iscont),
-        ABC('SETTABLE',  1, 2, 3),
-        ABx('LOADK',     2, k_rss_calcu),
-        ABx('CLOSURE',   3, rss_idx_calcu),
-        ABC('SETTABLE',  1, 2, 3),
-        ABx('LOADK',     2, k_rss_sclaim),
-        ABx('CLOSURE',   3, rss_idx_sclaim),
-        ABC('SETTABLE',  1, 2, 3),
-        ABx('LOADK',     2, k_rss_midgrd),
-        ABx('CLOSURE',   3, rss_idx_midgrd),
-        ABC('SETTABLE',  1, 2, 3),
         ABC('RETURN',    0, 1, 0),
     ]
     rss_top['code']  = rss_base_code + rss_tail
@@ -4340,103 +3127,3 @@ end
 
     patched_rss = encode_ls(rss_top, rss_r.header, 'RssSearchHandler.ls', len(raw_rss))
     return patched_net, patched_fog, patched_wmh, patched_wm, patched_rss
-
-
-def build_ui_worldmap_troop_list_patch(raw_uidwm):
-    """Patch UIDataWorldMapMgr.ls:RefreshShowTroopList so untagged or duplicate-tag
-    troops (e.g. from bot dispatches or rapid back-to-back marches) are never dropped
-    from ShowTroopList while still counted by GetMyTroopsNum() (fixes 4/4 showing only 3)."""
-    uid_dec = crypt_ls(raw_uidwm, 'UIDataWorldMapMgr.ls', encrypt=False)
-    uid_r = Reader(uid_dec)
-    uid_top = uid_r.proto()
-
-    target_idx = None
-    for idx, pr in enumerate(uid_top['protos']):
-        strs = proto_const_strs(pr)
-        if (
-            'DungeonHandler' in strs
-            and 'GetSessionData' in strs
-            and 'ShowTroopList' in strs
-            and 'GetDispatchTroopTagByIndex' in strs
-            and 'GetTroopInfoByTag' in strs
-        ):
-            target_idx = idx
-            break
-    if target_idx is None:
-        raise AssertionError("UIDataWorldMapMgr:RefreshShowTroopList proto not found")
-
-    orig_p = uid_top['protos'][target_idx]
-    assert orig_p['nups'] == 1 and orig_p['params'] == 2, (
-        f"Unexpected UIDataWorldMapMgr:RefreshShowTroopList signature: nups={orig_p['nups']} params={orig_p['params']}"
-    )
-
-    p_refresh = compile_lua_proto(r"""
-return function(self, session)
-    local list
-    local sessionData = nil
-    if session ~= nil then
-        sessionData = DungeonHandler:GetSessionData(session)
-        if sessionData == nil then
-            return
-        end
-        sessionData.ShowTroopList = {}
-        list = sessionData.ShowTroopList
-    else
-        self.ShowTroopList = {}
-        list = self.ShowTroopList
-    end
-
-    local seen = {}
-    for i = 1, 7 do
-        local tag = self:GetDispatchTroopTagByIndex(i, session)
-        local troopInfo = self:GetTroopInfoByTag(tag, session)
-        if troopInfo then
-            table.insert(list, troopInfo)
-            seen[troopInfo] = true
-        end
-    end
-
-    local allTroops = nil
-    if session ~= nil then
-        if sessionData then
-            allTroops = sessionData.AllTroops
-        end
-    elseif WorldMapHandler and WorldMapHandler.GetMyTroops then
-        allTroops = WorldMapHandler:GetMyTroops()
-    end
-    if type(allTroops) == "table" then
-        for _, v in pairs(allTroops) do
-            if type(v) == "table" and v.troop and not seen[v] then
-                table.insert(list, v)
-                seen[v] = true
-            end
-        end
-    end
-end
-""", '@UIDWM_RefreshShowTroopList.lua')
-    assert p_refresh['params'] == 2, (
-        f"Compiled RefreshShowTroopList params mismatch: params={p_refresh['params']}"
-    )
-    p_refresh['src'] = orig_p['src']
-    p_refresh['nups'] = orig_p['nups']
-    p_refresh['upvs'] = list(orig_p['upvs'])
-    uid_top['protos'][target_idx] = p_refresh
-
-    return encode_ls(uid_top, uid_r.header, 'UIDataWorldMapMgr.ls', len(raw_uidwm))
-
-
-def build_ui_troops_manage_patch(raw_uitm):
-    """Patch UIObjectAllUITroopsManage.ls so the troop list height is expanded
-    to 484.8 instead of clamping to 220.0 (3 commanders) at low display levels."""
-    ui_dec = crypt_ls(raw_uitm, 'UIObjectAllUITroopsManage.ls', encrypt=False)
-    ui_r = Reader(ui_dec)
-    ui_top = ui_r.proto()
-
-    target_p = find_proto(
-        ui_top,
-        label='UIObjectAllUITroopsManage:OnShow',
-        any_strs=('AllUITroopsManage_ListBox', 'GetDisplayLevel'),
-        required_nums=(220.0, 484.8),
-    )
-    replace_const(target_p, 220.0, 484.8, label='UIObjectAllUITroopsManage:OnShow')
-    return encode_ls(ui_top, ui_r.header, 'UIObjectAllUITroopsManage.ls', len(raw_uitm))

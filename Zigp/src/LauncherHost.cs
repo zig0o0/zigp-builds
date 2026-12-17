@@ -135,8 +135,7 @@ namespace ZigpAssistant
                             "autoevent.on",
                             "autouse.on",
                             "autorotate.on",
-                            "automarket.on", "automarket_cfg.txt",
-                            "autoorder.on", "autoorder_cfg.txt"
+                            "automarket.on", "automarket_cfg.txt"
                         })
                         {
                             string flagFile = Path.Combine(acc, "save", fn);

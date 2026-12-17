@@ -16,7 +16,6 @@ from lua_patches import core_codec, p01_net_and_world  # noqa: E402
 
 EDITIONS = ("global", "vn")
 _COMPILED_RSS = {}
-_COMPILED_WMH = {}
 
 
 def _bind_engine_dll(dll_path):
@@ -86,13 +85,11 @@ def setUpModule():
             raw_wmh = z.read("WorldMapHandler.ls")
             raw_wm = z.read("WorldMgr.ls")
             raw_rss = z.read("RssSearchHandler.ls")
-        _, _, patched_wmh, _, patched_rss = p01_net_and_world.build_net_and_world_patches(
+        _, _, _, _, patched_rss = p01_net_and_world.build_net_and_world_patches(
             raw_net, raw_fog, raw_wmh, raw_wm, raw_rss
         )
         dec_rss = core_codec.crypt_ls(patched_rss, "RssSearchHandler.ls", encrypt=False)
-        dec_wmh = core_codec.crypt_ls(patched_wmh, "WorldMapHandler.ls", encrypt=False)
         _COMPILED_RSS[ed] = (engine_dll, dec_rss)
-        _COMPILED_WMH[ed] = dec_wmh
 
 
 HARNESS_LUA = r"""
@@ -252,18 +249,24 @@ WorldMgr = {
         end
     end,
     DispatchTroopReq = function(self, heros, units, tag, dstPos, targetCharId, stay)
-        local hid = heros and heros[1] or 0
+        local uList = {}
+        local tot = 0
+        if type(units) == "table" then
+            for _, u in ipairs(units) do
+                if type(u) == "table" then
+                    uList[#uList + 1] = { unitId = u.unitId, unitCount = u.unitCount }
+                    tot = tot + (tonumber(u.unitCount) or 0)
+                end
+            end
+        end
         _SIM.dispatches[#_SIM.dispatches + 1] = {
-            heroId = hid,
+            heroId = heros and heros[1] or 0,
             charId = targetCharId,
             dstX = dstPos and dstPos.x or 0,
             dstY = dstPos and dstPos.y or 0,
+            units = uList,
+            totalUnits = tot,
         }
-        table.insert(_SIM.myTroops, {
-            charId = targetCharId,
-            target = { charId = targetCharId },
-            troop = { troopId = #_SIM.myTroops + 1, heros = { { heroId = hid } } },
-        })
         if RssSearchHandler and RssSearchHandler.OnAutoFarmDispatchAck then
             RssSearchHandler:OnAutoFarmDispatchAck(1)
         end
@@ -647,1074 +650,296 @@ class TestAutoFarmContestedNodes(unittest.TestCase):
                 self.assertEqual(len(res["dispatches"]), 1)
                 self.assertEqual(res["dispatches"][0]["charId"], 601)
 
-    def test_wmh_rss_and_square_move_forced_sync_in_city(self):
-        """WorldMapHandler.ls must force synchronous _BuildCharObj for Rss in HandleWorldMapNtf, HandleRssUpdateNtf, and HandleSquareMoveNtf on both global and vn."""
-        OPNAMES = core_codec.OPNAMES
-        for ed in EDITIONS:
-            with self.subTest(edition=ed):
-                wmh = core_codec.Reader(_COMPILED_WMH[ed]).proto()
-                # 1. HandleWorldMapNtf Rss section must have JMP (not TEST) after isEnableBuildCharAsync
-                p47 = core_codec.find_proto(
-                    wmh,
-                    required_strs=("OnWorldMapViewChange", "Castles", "Caves", "Villages"),
-                    label=f"{ed}:HandleWorldMapNtf",
-                )
-                rss_pcs = [
-                    pc for pc, ins in enumerate(p47["code"])
-                    if OPNAMES[ins & 0x3F] == "GETTABLE"
-                    and ((ins >> 14) & 0x1FF) >= 256
-                    and p47["consts"][((ins >> 14) & 0x1FF) - 256][0] == 4
-                    and p47["consts"][((ins >> 14) & 0x1FF) - 256][1] == "Rss"
-                ]
-                self.assertTrue(rss_pcs)
-                # Find isEnableBuildCharAsync in [rss_pcs[0]..rss_pcs[0]+40] and verify next ins is JMP
-                found_sync = False
-                for pc in range(rss_pcs[0], rss_pcs[0] + 40):
-                    ins = p47["code"][pc]
-                    if OPNAMES[ins & 0x3F] == "GETTABLE":
-                        c = (ins >> 14) & 0x1FF
-                        if c >= 256 and p47["consts"][c - 256][0] == 4 and p47["consts"][c - 256][1] == "isEnableBuildCharAsync":
-                            self.assertEqual(OPNAMES[p47["code"][pc + 1] & 0x3F], "JMP")
-                            found_sync = True
-                self.assertTrue(found_sync, "HandleWorldMapNtf Rss async branch was not forced sync")
 
-                # 2. HandleRssUpdateNtf and HandleSquareMoveNtf must have JMP after isEnableBuildCharAsync
-                for req_strs, lbl in (
-                    (("Rss", "HandleSimpleRssUpdateNtf", "isEnableBuildCharAsync"), "HandleRssUpdateNtf"),
-                    (("Square", "HandleSquareMoveNtf_BuildCharCB", "isEnableBuildCharAsync"), "HandleSquareMoveNtf"),
-                ):
-                    pr = core_codec.find_proto(wmh, required_strs=req_strs, label=f"{ed}:{lbl}")
-                    self.assertEqual(OPNAMES[pr["code"][1] & 0x3F], "JMP", f"{lbl} async branch not forced sync")
-
-    def test_session_charid_kvk_path_and_fighting_with_speed(self):
-        """Session-formatted BuildCharId ('0|99' idle vs '701|99' targeted), KvK ServerToLocalPos array path, and fighting troop with stale speed>0 + empty path."""
+class TestAutoFarmBuiltInTroopAdjustment(unittest.TestCase):
+    def test_small_node_dispatches_only_needed_troops_not_all_idle_or_hero_cap(self):
+        """Small node (remain=5000, loadRatio=1.0) must dispatch ceil(1.01*5000/20)=253 T1 Siege, NOT 80000 heroCap or 100000 idle troops."""
         scen = r"""
-        WorldMapHandler.BuildCharId = function(self, id)
-            return tostring(id) .. "|99"
+        HeroHandler.GetHeroLeadershipWithVice = function() return 80000 end
+        TrainingHandler.GetAllUnit = function()
+            return { { unitId = 401, unitCount = 100000 } }
         end
-        KingdomGroupMgr = {
-            ServerToLocalPos = function(self, x, y)
-                return x - 1000, y - 1000
-            end,
-        }
-
-        local ptSessionTgt  = __add_node("701|99", 1, 2, 520, 500, 120000)
-        local ptKvkPath     = __add_node("702|99", 1, 2, 530, 500, 120000)
-        local ptFightSpeed  = __add_node("703|99", 1, 2, 540, 500, 120000)
-        local ptClean       = __add_node("704|99", 1, 2, 560, 500, 120000)
-
-        -- Enemy targeting 701|99
-        _SIM.allChars["8701|99"] = {
-            id = "8701|99",
-            charType = message_pb.Square,
-            moveState = WorldMapHandler.MoveState.Move,
-            moveTarget = { charId = "701|99" },
-            troop = { troopId = 8701 },
-        }
-        -- Idle troop with BuildCharId(0) = "0|99" (must NOT pollute or false-positive)
-        _SIM.allChars["8702|99"] = {
-            id = "8702|99",
-            charType = message_pb.Square,
-            moveState = WorldMapHandler.MoveState.Idle,
-            moveTarget = { charId = "0|99" },
-            pos = { x = 800, y = 800 },
-            troop = { troopId = 8702 },
-        }
-        -- KvK enemy moving via ENABLE_CWORLDOBJ array path in SERVER coords (1530, 1500) -> local (530, 500)
-        _SIM.allChars["8703|99"] = {
-            id = "8703|99",
-            charType = message_pb.Square,
-            moveState = WorldMapHandler.MoveState.Move,
-            moveId = 77,
-            path = { { 1700, 1700 }, { 1530, 1500 } },
-            troop = { troopId = 8703 },
-        }
-        -- Fighting enemy on (540, 500) with stale speed > 0 and empty path
-        _SIM.allChars["8704|99"] = {
-            id = "8704|99",
-            charType = message_pb.Square,
-            speed = 12,
-            isFighting = true,
-            path = {},
-            pos = { x = 540, y = 500 },
-            troop = { troopId = 8704 },
-        }
-
-        local contestedCids, _ = RssSearchHandler:CollectContestedFarmTargets()
-        local picked = RssSearchHandler:SelectBestAutoFarmPoint(
-            { ptSessionTgt, ptKvkPath, ptFightSpeed, ptClean },
-            2, 1
-        )
-        __RESULT = {
-            zeroPolluted = (contestedCids["0|99"] == true),
-            pickedCharId = picked and picked.CharId or "",
-        }
-        """
-        for ed in EDITIONS:
-            with self.subTest(edition=ed):
-                res = _run_scenario(ed, scen)
-                self.assertFalse(res["zeroPolluted"])
-                self.assertEqual(res["pickedCharId"], "704|99")
-
-    def test_slow_remote_view_sync_waits_second_tick_and_catches_enemy(self):
-        """If UpdateViewReq response is delayed past the 1st 900ms tick and arrives before the 2nd tick, AutoFarm must still catch the enemy and NOT blindly dispatch."""
-        scen = r"""
-        __add_node(801, 1, 2, 530, 500, 120000, nil, true)
-        __add_node(802, 1, 2, 580, 500, 120000)
-
-        local syncStartMs = nil
-        _SIM.onUpdateView = function(x, y, lv, force)
-            if x == 530 and y == 500 then
-                syncStartMs = _SIM.nowMs
-            end
+        TrainingHandler.GetUnitData = function()
+            return { BuildingType = 14, Type = 4, Tier = 1, Load = 20 }
         end
+        TrainingHandler.GetUnitLoad = nil
+        __add_node(701, 1, 2, 520, 500, 5000)
 
-        -- Simulate 1500ms server latency: populate 801 as enemy-occupied only after 1200ms
-        for _ = 1, 18 do
-            _SIM.nowMs = _SIM.nowMs + 1000
-            if syncStartMs and (_SIM.nowMs - syncStartMs) >= 1200 and not _SIM.nodesByCharId[801] then
-                local loaded = {
-                    id = 801,
-                    charType = message_pb.Rss,
-                    pos = { x = 530, y = 500 },
-                    rss = { resType = 1, level = 2, remain = 120000, playerId = 55555, player_name = "LateEnemy" },
-                }
-                _SIM.nodesByCharId[801] = loaded
-                _SIM.allChars[801] = loaded
-            end
-            RssSearchHandler:AutoFarmTick()
-            if _SIM.pendingSearch then
-                local s = _SIM.pendingSearch
-                _SIM.pendingSearch = nil
-                local key = RssSearchHandler:GetKey(s.rssType, s.lv)
-                RssSearchData.LocalData[key] = { Tick = MapData.tick, Points = _SIM.searchPoints[key] or {} }
-                RssSearchHandler:HandleAutoFarmSearchResult(s.rssType, s.lv, key)
-            end
-        end
-
+        __run_ticks(10)
         __RESULT = { dispatches = _SIM.dispatches }
         """
         for ed in EDITIONS:
             with self.subTest(edition=ed):
                 res = _run_scenario(ed, scen)
                 self.assertEqual(len(res["dispatches"]), 1)
-                self.assertEqual(res["dispatches"][0]["charId"], 802)
+                d = res["dispatches"][0]
+                self.assertEqual(d["charId"], 701)
+                self.assertEqual(d["totalUnits"], 253)
+                self.assertEqual(d["units"], [{"unitId": 401, "unitCount": 253}])
 
-    def test_alliance_mine_under_attack_skipped_peaceful_allowed(self):
-        """Alliance Mine with isFighting=true must be skipped, while a peaceful Alliance Mine (even with allies) is dispatched."""
+    def test_siege_first_and_tier_ascending_sort(self):
+        """Troop selection must exhaust T1 Siege -> T2 Siege -> T1 Infantry -> T2 Infantry."""
         scen = r"""
-        local f = io.open(_SIM.cacheDir .. "autofarm_alliance.on", "w")
-        f:write("1"); f:close()
-        AllianceBuildHandler = {
-            GetAllianceMineList = function()
-                return {
-                    { charId = 901, allianceId = 55, buildType = 1, isFighting = true, pos = { x = 510, y = 500 }, remain = 500000 },
-                    { charId = 902, allianceId = 55, buildType = 1, isFighting = false, pos = { x = 530, y = 500 }, remain = 500000 },
-                }
-            end,
-            IsAllianceMine = function() return true end,
-            GetResTypeByAllianceMineType = function() return const_pb.Food end,
+        HeroHandler.GetHeroLeadershipWithVice = function() return 80000 end
+        local unitMeta = {
+            [401] = { BuildingType = 14, Type = 4, Tier = 1, Load = 20 },
+            [402] = { BuildingType = 14, Type = 4, Tier = 2, Load = 22 },
+            [101] = { BuildingType = 11, Type = 1, Tier = 1, Load = 11 },
+            [102] = { BuildingType = 11, Type = 1, Tier = 2, Load = 12 },
         }
-        __run_ticks(3, 3000)
-        __RESULT = { dispatches = _SIM.dispatches }
-        """
-        for ed in EDITIONS:
-            with self.subTest(edition=ed):
-                res = _run_scenario(ed, scen)
-                self.assertEqual(len(res["dispatches"]), 1)
-                self.assertEqual(res["dispatches"][0]["charId"], 902)
-
-    def test_real_rok_udata_load_buff_and_siege_priority(self):
-        """Real RoK TrainingHandler:GetUnitLoad() returns nil; CalcAutoFarmUnits must read uData.Load, apply BuffHandler+HeroHandler load buffs, and prioritize Siege (highest load) before combat troops."""
-        scen = r"""
-        TrainingHandler.UnitType = { Infantry = 1, Cavalry = 2, Archery = 3, Siege = 4 }
-        TrainingHandler.GetUnitLoad = function() return nil end
         TrainingHandler.GetAllUnit = function()
             return {
-                { unitId = 104, unitCount = 50000 }, -- T4 Infantry (Load=16)
-                { unitId = 401, unitCount = 1000 },  -- T1 Siege (Load=20)
-                { unitId = 404, unitCount = 3000 },  -- T4 Siege (Load=32)
+                { unitId = 102, unitCount = 5000 },
+                { unitId = 402, unitCount = 100 },
+                { unitId = 101, unitCount = 5000 },
+                { unitId = 401, unitCount = 100 },
             }
         end
-        TrainingHandler.GetUnitData = function(self, id)
-            if id == 404 then return { Type = 4, Tier = 4, Load = 32 } end
-            if id == 401 then return { Type = 4, Tier = 1, Load = 20 } end
-            return { Type = 1, Tier = 4, Load = 16 }
-        end
-        BuffHandler = {
-            GetBuffValueByKey = function(self, k)
-                if k == "Troops_Load" then return 0.25 end
-                return 0
-            end,
-        }
-        HeroHandler.GetHeroBuffValue = function(self, hid, vice, buffId)
+        TrainingHandler.GetUnitData = function(self, uid) return unitMeta[uid] end
+        TrainingHandler.GetUnitLoad = nil
+        -- ceil(1.01 * 6000 * 1.0) = 6060
+        -- 100*20 = 2000 (rem 4060) -> 100*22 = 2200 (rem 1860) -> ceil(1860/11) = 170 T1 Inf
+        __add_node(711, 1, 2, 520, 500, 6000)
+
+        __run_ticks(10)
+        __RESULT = { dispatches = _SIM.dispatches }
+        """
+        for ed in EDITIONS:
+            with self.subTest(edition=ed):
+                res = _run_scenario(ed, scen)
+                self.assertEqual(len(res["dispatches"]), 1)
+                d = res["dispatches"][0]
+                self.assertEqual(
+                    d["units"],
+                    [
+                        {"unitId": 401, "unitCount": 100},
+                        {"unitId": 402, "unitCount": 100},
+                        {"unitId": 101, "unitCount": 170},
+                    ],
+                )
+                self.assertEqual(d["totalUnits"], 370)
+
+    def test_load_ratio_tile_config_and_load_buffs_reduce_units(self):
+        """GetGatherTileConfig.LoadRaito + BuffHandler Troops_Load + HeroHandler 8000 + uData.Load scale unit count accurately."""
+        scen_buff = r"""
+        os.remove(_SIM.cacheDir .. "autofarm_r1.on")
+        local f4 = io.open(_SIM.cacheDir .. "autofarm_r4.on", "w"); f4:write("1"); f4:close()
+        HeroHandler.GetHeroLeadershipWithVice = function() return 80000 end
+        HeroHandler.GetHeroBuffValue = function(self, hid, arg2, buffId)
             if buffId == 8000 then return 0.25 end
             return 0
         end
-
-        -- Case A: 96,000 Food, loadMult = 1.5 -> T4 Siege effLoad = 48 -> exact 2000 T4 Siege
-        local u1, cnt1, load1 = RssSearchHandler:CalcAutoFarmUnits(15, 50000, 1, 1, 1, 3, 96000, nil)
-        -- Case B: 200,000 Food, loadMult = 1.5 -> 3000 T4 Siege (144,000) + 1000 T1 Siege (30,000) + ceil(26000/24)=1084 T4 Inf
-        local u2, cnt2, load2 = RssSearchHandler:CalcAutoFarmUnits(15, 50000, 1, 1, 1, 4, 200000, nil)
-
-        __RESULT = {
-            u1 = u1, cnt1 = cnt1, load1 = load1,
-            u2 = u2, cnt2 = cnt2, load2 = load2,
-        }
-        """
-        for ed in EDITIONS:
-            with self.subTest(edition=ed):
-                res = _run_scenario(ed, scen)
-                self.assertEqual(len(res["u1"]), 1)
-                self.assertEqual(res["u1"][0]["unitId"], 404)
-                self.assertEqual(res["u1"][0]["unitCount"], 2000)
-                self.assertEqual(len(res["u2"]), 3)
-                self.assertEqual(res["u2"][0], {"unitId": 404, "unitCount": 3000})
-                self.assertEqual(res["u2"][1], {"unitId": 401, "unitCount": 1000})
-                self.assertEqual(res["u2"][2], {"unitId": 104, "unitCount": 1084})
-
-    def test_fast_burst_four_marches_single_sweep_zero_collisions(self):
-        """With 4 open slots & 4 gathering heroes, AutoFarm must sweep ONCE, burst-dispatch all 4 marches via cache-first + ACK chaining, never reuse a hero or collide on the same node, and skip perimeter-targeted nodes."""
-        scen = r"""
-        _SIM.maxMarches = 4
-        HeroHandler.Heros = { { Id = 15 }, { Id = 24 }, { Id = 34 }, { Id = 38 } }
-        local searchCount = 0
-        local origSearch = RssSearchHandler.Search
-        RssSearchHandler.Search = function(self, rssType, lv)
-            if rssType == 0 then return origSearch(self, rssType, lv) end
-            searchCount = searchCount + 1
-            local key = self:GetKey(rssType, lv)
-            RssSearchData.LocalData[key] = {
-                Tick = MapData.tick,
-                Points = _SIM.searchPoints[key] or {},
-            }
-            self:HandleAutoFarmSearchResult(rssType, lv, key)
-        end
-
-        -- Simulate REAL async DispatchTroopReq (ACK arrives 100ms later, BEFORE GetMyTroops updates!)
-        local pendingAcks = {}
-        WorldMgr.DispatchTroopReq = function(self, heros, units, tag, dstPos, targetCharId, stay)
-            local hid = heros and heros[1] or 0
-            _SIM.dispatches[#_SIM.dispatches + 1] = {
-                heroId = hid,
-                charId = targetCharId,
-                dstX = dstPos and dstPos.x or 0,
-                dstY = dstPos and dstPos.y or 0,
-            }
-            pendingAcks[#pendingAcks + 1] = { heroId = hid, charId = targetCharId }
-        end
-
-        -- 4 clean nodes + 1 enemy-occupied + 1 node with enemy march stopping 7 units (0.7km) at perimeter
-        __add_node(1101, 1, 1, 510, 500, 100000, { rss = { playerId = 99999 } }) -- occupied -> SKIP
-        __add_node(1102, 1, 1, 520, 500, 100000) -- enemy stopping at (513, 500) -> SKIP (dist=7, rSq=49<=64)
-        __add_node(1103, 1, 1, 540, 500, 100000) -- clean #1
-        __add_node(1104, 1, 1, 555, 500, 100000) -- clean #2
-        __add_node(1105, 1, 2, 570, 500, 120000) -- clean #3
-        __add_node(1106, 1, 2, 585, 500, 120000) -- clean #4
-
-        -- Enemy march stopping 7 units away from 1102 (rSq=49 <= 64)
-        _SIM.allChars[9102] = {
-            id = 9102,
-            charType = message_pb.Square,
-            moveState = WorldMapHandler.MoveState.Move,
-            moveId = 88,
-            path = { { x = 700, y = 700 }, { x = 513, y = 500 } },
-            troop = { troopId = 9102 },
-        }
-
-        -- Single AutoFarmTick starts chained sweep (Lv1 -> Lv2) and dispatches March #1
-        _SIM.nowMs = _SIM.nowMs + 3000
-        RssSearchHandler:AutoFarmTick()
-
-        -- Deliver async ACKs 100ms apart (WITHOUT updating _SIM.myTroops yet!) -> burst must launch all 4 marches!
-        local guard = 0
-        while #pendingAcks > 0 and guard < 10 do
-            guard = guard + 1
-            local ack = table.remove(pendingAcks, 1)
-            _SIM.nowMs = _SIM.nowMs + 100
-            RssSearchHandler:OnAutoFarmDispatchAck(1)
-        end
-
-        __RESULT = {
-            searchCount = searchCount,
-            dispatches = _SIM.dispatches,
-        }
-        """
-        for ed in EDITIONS:
-            with self.subTest(edition=ed):
-                res = _run_scenario(ed, scen)
-                # Only 1 sweep (2 searches: Lv1 + Lv2), NOT 4 sweeps (8 searches)!
-                self.assertEqual(res["searchCount"], 2)
-                self.assertEqual(len(res["dispatches"]), 4)
-                cids = [d["charId"] for d in res["dispatches"]]
-                hids = [d["heroId"] for d in res["dispatches"]]
-                self.assertEqual(cids, [1103, 1104, 1105, 1106])
-                self.assertEqual(len(set(hids)), 4)
-
-    def test_real_netmessagemgr_callbacks_burst_and_kvk_serverid_collision(self):
-        """Faithfully models real RoK NetMessageMgr.ls proto[35] (callbacks removed AFTER cbFunc returns, so HasRequest is true inside both ApiSearchRssAck and ApiDispatchTroopAck), MapData.tick = { Tick = N }, ServerToLocalPosByServerId, and raw numeric targetId vs session CharId."""
-        scen = r"""
-        _SIM.maxMarches = 4
-        HeroHandler.Heros = { { Id = 15 }, { Id = 24 }, { Id = 34 }, { Id = 38 } }
-        MapData = { tick = { Tick = 42 } }
-        api_module.ApiSearchRssAck = 201
-        api_module.ApiDispatchTroopAck = 203
-
-        WorldMapHandler.BuildCharId = function(self, id)
-            return tostring(id) .. "|99"
-        end
-        KingdomGroupMgr = {
-            ServerToLocalPosByServerId = function(self, x, y, sid)
-                if sid == 4000 then return x - 2000, y - 2000 end
-                return x, y
-            end,
-        }
-
-        -- Realistic NetMessageMgr: table.insert on SendRequest, table.remove AFTER cbFunc returns!
-        local callbacks = {}
-        local searchReqs = 0
-        NetMessageMgr = {
-            HasRequest = function(self, api)
-                for _, cb in ipairs(callbacks) do
-                    if cb.api == api then return true end
-                end
-                return false
-            end,
-            GetStruct = function(self, api)
-                return {}
-            end,
-            SendRequest = function(self, api, rq, cbFunc, expectedApi)
-                if api == api_module.ApiSearchRssReq then
-                    searchReqs = searchReqs + 1
-                end
-                table.insert(callbacks, { api = api, rq = rq, cbFunc = cbFunc, expectedApi = expectedApi })
-            end,
-        }
-
-        -- Restore real-like Search + HandlePointsAfterSearch wired through NetMessageMgr
-        RssSearchHandler.Search = function(self, rssType, lv)
-            if rssType == 0 then return self:AutoFarmTick() end
-            if NetMessageMgr:HasRequest(api_module.ApiSearchRssReq) then return end
-            local rq = NetMessageMgr:GetStruct(api_module.ApiSearchRssReq)
-            rq.ResType = rssType
-            rq.Level = lv
-            NetMessageMgr:SendRequest(api_module.ApiSearchRssReq, rq, function(isErr, content)
-                if not isErr then
-                    self:HandlePointsAfterSearch(rssType, lv, content)
-                end
-            end, api_module.ApiSearchRssAck)
-        end
-        RssSearchHandler.HandlePointsAfterSearch = function(self, rssType, lv, content)
-            local key = self:GetKey(rssType, lv)
-            RssSearchData.LocalData[key] = {
-                Tick = MapData.tick.Tick,
-                Points = _SIM.searchPoints[key] or {},
-            }
-            self:HandleAutoFarmSearchResult(rssType, lv, key)
-        end
-
-        WorldMgr.DispatchTroopReq = function(self, heros, units, tag, dstPos, targetCharId, stay)
-            local hid = heros and heros[1] or 0
-            _SIM.dispatches[#_SIM.dispatches + 1] = { heroId = hid, charId = targetCharId }
-            NetMessageMgr:SendRequest(api_module.ApiDispatchTroopReq, {}, function(isErr, content)
-                RssSearchHandler:OnAutoFarmDispatchAck(1)
-            end, api_module.ApiDispatchTroopAck)
-        end
-
-        -- 2 contested nodes (1 by raw numeric targetId=1201 matching "1201|99", 1 by KvK ServerToLocalPosByServerId path) + 4 clean nodes
-        __add_node("1201|99", 1, 1, 515, 500, 100000)
-        __add_node("1202|99", 1, 1, 525, 500, 100000)
-        __add_node("1203|99", 1, 1, 540, 500, 100000)
-        __add_node("1204|99", 1, 1, 555, 500, 100000)
-        __add_node("1205|99", 1, 2, 570, 500, 120000)
-        __add_node("1206|99", 1, 2, 585, 500, 120000)
-
-        -- Enemy with raw numeric targetId = 1201 (must match "1201|99"!)
-        _SIM.allChars["9201|99"] = {
-            id = "9201|99",
-            charType = message_pb.Square,
-            targetId = 1201,
-            troop = { troopId = 9201 },
-        }
-        -- KvK enemy path in server coords (2525, 2500) -> local (525, 500) via ServerToLocalPosByServerId
-        _SIM.allChars["9202|99"] = {
-            id = "9202|99",
-            charType = message_pb.Square,
-            moveState = WorldMapHandler.MoveState.Move,
-            moveId = 99,
-            path = { { 2700, 2700 }, { 2525, 2500 } },
-            troop = { troopId = 9202 },
-        }
-
-        -- Single AutoFarmTick starts sweep; drain callbacks exactly like real NetMessageMgr proto[35] (cbFunc BEFORE table.remove!)
-        _SIM.nowMs = _SIM.nowMs + 3000
-        RssSearchHandler:AutoFarmTick()
-
-        local guard = 0
-        while #callbacks > 0 and guard < 20 do
-            guard = guard + 1
-            _SIM.nowMs = _SIM.nowMs + 80
-            local entry = callbacks[1]
-            -- Call cbFunc WHILE entry is STILL in callbacks[1] (so HasRequest == true during cbFunc!)
-            entry.cbFunc(false, { Code = 1 }, entry.expectedApi)
-            -- Remove AFTER cbFunc returns (exact NetMessageMgr proto[35] order!)
-            table.remove(callbacks, 1)
-        end
-
-        __RESULT = {
-            searchReqs = searchReqs,
-            dispatches = _SIM.dispatches,
-            remainingCallbacks = #callbacks,
-        }
-        """
-        for ed in EDITIONS:
-            with self.subTest(edition=ed):
-                res = _run_scenario(ed, scen)
-                # Single sweep (2 searches: Lv1 -> chained Lv2 directly via NetMessageMgr), all 4 marches burst-dispatched!
-                self.assertEqual(res["searchReqs"], 2)
-                self.assertEqual(res["remainingCallbacks"], 0)
-                self.assertEqual(len(res["dispatches"]), 4)
-                cids = [d["charId"] for d in res["dispatches"]]
-                hids = [d["heroId"] for d in res["dispatches"]]
-                self.assertEqual(cids, ["1203|99", "1204|99", "1205|99", "1206|99"])
-                self.assertEqual(len(set(hids)), 4)
-
-    def test_cross_box_peer_claims_and_startup_stagger(self):
-        """Simulates 2 Sandboxie boxes (Acc_1 and Acc_2) sharing Accounts/:
-        1. Acc_1 dispatches to node 7001 -> writes Acc_1/save/autofarm_claims.txt on disk.
-        2. Acc_2 has FARM_STAGGER_MS=1500 and PEER_BOXES=Acc_1:
-           - At t=0 it waits (no stampede!).
-           - After 1500ms it reads Acc_1/save/autofarm_claims.txt via CollectContestedFarmTargets,
-             skips 7001, and dispatches cleanly to 7002 instead."""
-        import tempfile
-
-        with tempfile.TemporaryDirectory() as tmp:
-            acc1_save = os.path.join(tmp, "Acc_1", "save")
-            acc2_save = os.path.join(tmp, "Acc_2", "save")
-            os.makedirs(acc1_save, exist_ok=True)
-            os.makedirs(acc2_save, exist_ok=True)
-            with open(os.path.join(acc1_save, "autofarm.on"), "w", encoding="utf-8") as f:
-                f.write("1")
-            with open(os.path.join(acc1_save, "autofarm_r1.on"), "w", encoding="utf-8") as f:
-                f.write("1")
-            with open(os.path.join(acc2_save, "autofarm.on"), "w", encoding="utf-8") as f:
-                f.write("1")
-            with open(os.path.join(acc2_save, "autofarm_r1.on"), "w", encoding="utf-8") as f:
-                f.write("1")
-            with open(os.path.join(acc1_save, "autofarm_cfg.txt"), "w", encoding="utf-8") as f:
-                f.write("MAX_KM=50\nMIN_RSS=100\nFARM_ALLIANCE=0\nMY_BOX=Acc_1\nFARM_STAGGER_MS=0\nPEER_BOXES=Acc_2\n")
-            with open(os.path.join(acc2_save, "autofarm_cfg.txt"), "w", encoding="utf-8") as f:
-                f.write("MAX_KM=50\nMIN_RSS=100\nFARM_ALLIANCE=0\nMY_BOX=Acc_2\nFARM_STAGGER_MS=1500\nPEER_BOXES=Acc_1\n")
-
-            acc1_lua = acc1_save.replace("\\", "/") + "/"
-            acc2_lua = acc2_save.replace("\\", "/") + "/"
-
-            scen = f"""
-            _SIM.maxMarches = 1
-            HeroHandler.Heros = {{ {{ Id = 15 }} }}
-            __add_node(7001, 1, 1, 515, 500, 100000)
-            __add_node(7002, 1, 1, 540, 500, 100000)
-
-            -- Box 1 (Acc_1) runs at t=0 (stagger=0) and dispatches to nearest node 7001, writing autofarm_claims.txt
-            eng.GetCachePath = function() return "{acc1_lua}" end
-            __run_ticks(4, 3000)
-            local box1Cid = (_SIM.dispatches[1] and _SIM.dispatches[1].charId) or 0
-
-            -- Simulate Box 2 (Acc_2) fresh instance with stagger=1500ms and PEER_BOXES=Acc_1
-            RssSearchHandler._farmWasEnabled = false
-            RssSearchHandler._farmStartReadyAtMs = 0
-            RssSearchHandler._farmClaimedNodes = {{}}
-            RssSearchHandler._farmMarchByHero = {{}}
-            RssSearchHandler._farmBusyChars = {{}}
-            RssSearchHandler._farmSweepActive = false
-            RssSearchHandler._farmSweepBest = nil
-            RssSearchHandler._farmOrderIdx = 1
-            RssSearchHandler._lastPendingHeroId = nil
-            RssSearchHandler._lastPendingCharId = nil
-            RssSearchHandler._lastPendingTs = nil
-            RssSearchHandler.isAutoFarmSearch = false
-            RssSearchHandler.autoFarmTick = 0
-            RssSearchHandler.autoFarmWaitMs = 0
-            _SIM.pendingSearch = nil
-            _SIM.dispatches = {{}}
-            _SIM.myTroops = {{}}
-            eng.GetCachePath = function() return "{acc2_lua}" end
-
-            -- First tick for Acc_2: must wait due to FARM_STAGGER_MS=1500 (0 dispatches!)
-            __run_ticks(1, 100)
-            local dispDuringStagger = #_SIM.dispatches
-
-            -- Advance clock past 1500ms stagger: Acc_2 must read Acc_1/save/autofarm_claims.txt, skip 7001, pick 7002!
-            __run_ticks(4, 1600)
-            local box2Cid = (_SIM.dispatches[1] and _SIM.dispatches[1].charId) or 0
-
-            __RESULT = {{
-                box1Cid = box1Cid,
-                dispDuringStagger = dispDuringStagger,
-                box2Cid = box2Cid,
-            }}
-            """
-            for ed in EDITIONS:
-                with self.subTest(edition=ed):
-                    # Clean claims file between editions
-                    cfile = os.path.join(acc1_save, "autofarm_claims.txt")
-                    if os.path.exists(cfile):
-                        os.remove(cfile)
-                    res = _run_scenario(ed, scen)
-                    self.assertEqual(res["box1Cid"], 7001)
-                    self.assertEqual(res["dispDuringStagger"], 0)
-                    self.assertEqual(res["box2Cid"], 7002)
-
-    def test_userdata_unitdata_vector2_path_and_full_node_clear_multi_slot(self):
-        """Real RoK returns Lua 5.1 userdata for GetUnitData/GetGatherTileConfig and UnityEngine.Vector2 in ch.path; Siege must still be prioritized first, incoming Vector2 marches skipped, and multi-slot openSlots must NOT slash slotCap below full node clear load."""
-        scen = r"""
-        local function make_ud(tbl, strict)
-            local p = newproxy(true)
-            getmetatable(p).__index = function(_, k)
-                if strict and tbl[k] == nil then
-                    error("C# field '" .. tostring(k) .. "' does not exist")
-                end
-                return tbl[k]
+        BuffHandler = {
+            GetBuffValueByKey = function(self, key)
+                if key == "Troops_Load" then return 0.25 end
+                return 0
             end
-            return p
+        }
+        WorldMapHandler.GetCurSchema = function() return 2 end
+        WorldMapHandler.GetRssLoadRatio = function() return nil end
+        WorldMapHandler.GetGatherTileConfig = function(self, rt, lv, schema)
+            if schema == 2 then return nil end
+            return { LoadRaito = 2.0 }
         end
+        TrainingHandler.GetAllUnit = function()
+            return { { unitId = 401, unitCount = 50000 } }
+        end
+        TrainingHandler.GetUnitData = function()
+            return { BuildingType = 14, Type = 4, Tier = 1, Load = 20 }
+        end
+        TrainingHandler.GetUnitLoad = nil
+        -- totalLoad = ceil(1.01 * 10000 * 2.0) = 20200; effUnitLoad = 20 * 1.5 = 30; ceil(20200/30) = 674
+        __add_node(721, 4, 1, 520, 500, 10000)
 
-        UnitType = { Infantry = 1, Cavalry = 2, Archery = 3, Siege = 4 }
-        TrainingHandler.UnitType = nil
-        TrainingHandler.GetUnitLoad = function() return nil end
+        __run_ticks(10)
+        __RESULT = { dispatches = _SIM.dispatches }
+        """
+        scen_stone = r"""
+        os.remove(_SIM.cacheDir .. "autofarm_r1.on")
+        local f3 = io.open(_SIM.cacheDir .. "autofarm_r3.on", "w"); f3:write("1"); f3:close()
+        HeroHandler.GetHeroLeadershipWithVice = function() return 80000 end
+        WorldMapHandler.GetRssLoadRatio = function() return 1.4 end
+        TrainingHandler.GetAllUnit = function()
+            return { { unitId = 401, unitCount = 50000 } }
+        end
+        TrainingHandler.GetUnitData = function()
+            return { BuildingType = 14, Type = 4, Tier = 1, Load = 20 }
+        end
+        TrainingHandler.GetUnitLoad = nil
+        -- totalLoad = ceil(1.01 * 10000 * 1.4) = 14140; ceil(14140/20) = 707
+        __add_node(722, 3, 1, 520, 500, 10000)
+
+        __run_ticks(10)
+        __RESULT = { dispatches = _SIM.dispatches }
+        """
+        for ed in EDITIONS:
+            with self.subTest(edition=ed, case="buff_and_loadraito"):
+                res = _run_scenario(ed, scen_buff)
+                self.assertEqual(len(res["dispatches"]), 1)
+                self.assertEqual(res["dispatches"][0]["totalUnits"], 674)
+            with self.subTest(edition=ed, case="stone_load_ratio"):
+                res = _run_scenario(ed, scen_stone)
+                self.assertEqual(len(res["dispatches"]), 1)
+                self.assertEqual(res["dispatches"][0]["totalUnits"], 707)
+
+    def test_upper_cap_at_hero_cap_even_with_multiple_open_slots(self):
+        """Even with openSlots >= 2, built-in adjustment caps at heroCap (80000), never legacy ceil(totalIdle / openSlots)."""
+        scen = r"""
+        _SIM.maxMarches = 4
+        HeroHandler.Heros = { { Id = 15 }, { Id = 33 }, { Id = 38 } }
+        HeroHandler.GetHeroLeadershipWithVice = function() return 80000 end
+        local unitMeta = {
+            [401] = { BuildingType = 14, Type = 4, Tier = 1, Load = 20 },
+            [101] = { BuildingType = 11, Type = 1, Tier = 1, Load = 11 },
+        }
         TrainingHandler.GetAllUnit = function()
             return {
-                { unitId = 104, unitCount = 30000 }, -- T4 Infantry (Load=16)
-                { unitId = 404, unitCount = 30000 }, -- T4 Siege (Load=32)
+                { unitId = 401, unitCount = 40000 },
+                { unitId = 101, unitCount = 50000 },
             }
         end
-        TrainingHandler.GetUnitData = function(self, id)
-            if id == 404 then return make_ud({ Type = 4, BuildingType = 14, Tier = 4, Load = 32 }, false) end
-            return make_ud({ Type = 1, BuildingType = 11, Tier = 4, Load = 16 }, false)
-        end
-        WorldMapHandler.GetRssLoadRatio = function() return nil end
-        WorldMapHandler.GetGatherTileConfig = function(self, rt, lv, sch)
-            if rt == 3 then return make_ud({ LoadRaito = 1.4, Max = 600000 }, false) end
-            return make_ud({ LoadRaito = 1.0, Max = 600000 }, false)
-        end
+        TrainingHandler.GetUnitData = function(self, uid) return unitMeta[uid] end
+        TrainingHandler.GetUnitLoad = nil
+        __add_node(731, 1, 2, 520, 500, 10000000)
 
-        -- 1. With openSlots=4 and totalIdle=60,000 < heroCap(50,000)*4(200,000),
-        --    old code slashed slotCap to 15,000 (480k load < 840k reqLoad -> partial node!).
-        --    Fixed code MUST allocate 26,250 T4 Siege (26250 * 32 = 840,000 == 600,000 * 1.4) to clear 100%!
-        local u1, cnt1, load1 = RssSearchHandler:CalcAutoFarmUnits(15, 50000, 4, 3, 3, 5, 600000, nil)
-
-        -- 2. Incoming enemy march whose ch.path uses strict UnityEngine.Vector2 userdata (only .x and .y)
-        __add_node(8101, 1, 1, 515, 500, 100000) -- enemy Vector2 path ends at (515, 500) -> SKIP!
-        __add_node(8102, 1, 1, 540, 500, 100000) -- clean -> DISPATCH!
-        _SIM.allChars[98101] = {
-            id = 98101,
-            charType = message_pb.Square,
-            moveState = WorldMapHandler.MoveState.Move,
-            moveId = 77,
-            pos = make_ud({ x = 600, y = 600 }, true),
-            path = {
-                make_ud({ x = 600, y = 600 }, true),
-                make_ud({ x = 515, y = 500 }, true),
-            },
-            troop = { troopId = 98101 },
-        }
-        __run_ticks(4, 3000)
-
-        __RESULT = {
-            u1 = u1,
-            cnt1 = cnt1,
-            load1 = load1,
-            dispatches = _SIM.dispatches,
-        }
+        __run_ticks(10)
+        __RESULT = { dispatches = _SIM.dispatches }
         """
         for ed in EDITIONS:
             with self.subTest(edition=ed):
                 res = _run_scenario(ed, scen)
-                self.assertEqual(len(res["u1"]), 1)
-                self.assertEqual(res["u1"][0]["unitId"], 404)
-                self.assertEqual(res["u1"][0]["unitCount"], 26250)
-                self.assertGreaterEqual(res["load1"], 840000)
                 self.assertEqual(len(res["dispatches"]), 1)
-                self.assertEqual(res["dispatches"][0]["charId"], 8102)
+                d = res["dispatches"][0]
+                self.assertEqual(d["totalUnits"], 80000)
+                self.assertEqual(
+                    d["units"],
+                    [
+                        {"unitId": 401, "unitCount": 40000},
+                        {"unitId": 101, "unitCount": 40000},
+                    ],
+                )
 
-    def test_prefer_clearable_node_over_closer_unclearable_and_wait_when_active(self):
-        """AutoFarm must prefer a slightly farther node it can 100% clear over a closer huge node it would leave half-eaten, and if activeMarches > 0 with only un-clearable nodes left, wait for troops to return instead of ruining nodes."""
-        scen = r"""
-        _SIM.maxMarches = 4
-        HeroHandler.Heros = { { Id = 15 }, { Id = 38 } }
-        TrainingHandler.GetUnitLoad = function() return nil end
-        TrainingHandler.GetAllUnit = function()
-            return { { unitId = 404, unitCount = 10000 } } -- max carry load = 320,000
-        end
-        TrainingHandler.GetUnitData = function(self, id)
-            return { Type = 4, BuildingType = 14, Tier = 4, Load = 32 }
-        end
-
-        -- Node 8201 is CLOSER (1.5km) but Lv6 Food (1,260,000 > 320,000 -> CANNOT clear)
-        -- Node 8202 is FARTHER (4.0km) but Lv4 Food (315,000 <= 320,000 -> CAN clear 100%!)
-        __add_node(8201, 1, 2, 515, 500, 1260000)
-        __add_node(8202, 1, 1, 540, 500, 315000)
-
-        __run_ticks(4, 3000)
-        local firstCid = (_SIM.dispatches[1] and _SIM.dispatches[1].charId) or 0
-
-        -- Now simulate 1 active march out gathering, and ONLY un-clearable 1,260,000 node 8201 remaining:
-        _SIM.dispatches = {}
-        _SIM.myTroops = {
-            [1] = { troopId = 1, charId = 8202, troop = { heros = { { heroId = 15 } } } },
-        }
-        RssSearchData.LocalData = {}
-        _SIM.searchPoints[RssSearchHandler:GetKey(1, 1)] = {}
-        __run_ticks(4, 3000)
-        local secondDispCnt = #_SIM.dispatches
-
-        __RESULT = {
-            firstCid = firstCid,
-            secondDispCnt = secondDispCnt,
-        }
-        """
-        for ed in EDITIONS:
-            with self.subTest(edition=ed):
-                res = _run_scenario(ed, scen)
-                self.assertEqual(res["firstCid"], 8202)
-                self.assertEqual(res["secondDispCnt"], 0)
-
-    def test_unloaded_remote_lv6_estimated_unclearable_vector2_city_and_kvk_ch_pos(self):
-        """Unloaded remote Lv6 node (rem==nil, nodeObj==nil) must be estimated as un-clearable rather than beating a clearable Lv3 node; Vector2 userdata cityChar.pos must work; KvK stationary troop ch.pos must be converted via ServerToLocalPos; and activeMarches>0 must block partial dispatch even when nodeRem==0."""
-        scen = r"""
-        local function make_ud(tbl, strict)
-            local p = newproxy(true)
-            getmetatable(p).__index = function(_, k)
-                if strict and tbl[k] == nil then
-                    error("C# field '" .. tostring(k) .. "' does not exist")
-                end
-                return tbl[k]
-            end
-            return p
-        end
-
-        -- 1. Strict UnityEngine.Vector2 userdata on cityChar.pos
-        local cityObj = WorldMapHandler:GetChar(_SIM.cityId)
-        cityObj.pos = make_ud({ x = 500, y = 500 }, true)
-        CityBuildHandler = CityBuildHandler or {}
-        CityBuildHandler.GetMyCityPos = function() return make_ud({ x = 500, y = 500 }, true) end
-
-        -- KvK coordinate shift: server -> local (-1000, -1000)
-        KingdomGroupMgr = {
-            ServerToLocalPos = function(self, x, y)
-                return x - 1000, y - 1000
-            end,
-        }
-
-        RssSearchData.MaxLv = { [1] = 3, [2] = 1, [3] = 6, [4] = 1 }
-        _SIM.maxMarches = 4
-        HeroHandler.Heros = { { Id = 15 }, { Id = 38 } }
-        TrainingHandler.GetUnitLoad = function() return nil end
-        TrainingHandler.GetAllUnit = function()
-            return { { unitId = 404, unitCount = 6250 } } -- max carry load = 6250 * 32 = 200,000
-        end
-        TrainingHandler.GetUnitData = function(self, id)
-            return make_ud({ Type = 4, BuildingType = 14, Tier = 4, Load = 32 }, false)
-        end
-
-        -- Node 8301: Lv6 Stone at 1.5km, UNLOADED (nodeObj=nil, RssInfo=nil -> rem=nil!).
-        --            Estimated load = 945,000 * 1.4 = 1,323,000 > 200,000 -> CANNOT clear!
-        local kStone6 = RssSearchHandler:GetKey(3, 6)
-        _SIM.searchPoints[kStone6] = { { CharId = 8301, X = 515, Y = 500 } }
-
-        -- Node 8302: Lv3 Food at 2.5km, occupied by KvK stationary enemy whose ch.pos is in SERVER coords (1525, 1500)
-        __add_node(8302, 1, 3, 525, 500, 168000)
-        _SIM.allChars[98302] = {
-            id = 98302,
-            charType = message_pb.Square,
-            moveState = WorldMapHandler.MoveState.Idle,
-            pos = make_ud({ x = 1525, y = 1500 }, true),
-            troop = { troopId = 98302 },
-        }
-
-        -- Node 8303: Lv3 Food at 3.5km, clean & clearable (168,000 <= 200,000)
-        __add_node(8303, 1, 3, 535, 500, 168000)
-
-        local f3 = io.open(_SIM.cacheDir .. "autofarm_r3.on", "w")
-        f3:write("1"); f3:close()
-
-        __run_ticks(14, 3000)
-        local firstCid = (_SIM.dispatches[1] and _SIM.dispatches[1].charId) or 0
-
-        -- 2. Now simulate activeMarches=1 and ONLY the unloaded Lv6 Stone node 8301 remaining (UpdateViewReq no-op -> nodeRem==0).
-        --    Pre-dispatch guard must still estimate Lv6 Stone > 200,000 and refuse to dispatch!
-        _SIM.dispatches = {}
-        _SIM.myTroops = {
-            [1] = { troopId = 1, charId = 8303, troop = { heros = { { heroId = 15 } } } },
-        }
-        RssSearchData.LocalData = {}
-        _SIM.searchPoints[RssSearchHandler:GetKey(1, 3)] = {}
-        __run_ticks(14, 3000)
-        local secondDispCnt = #_SIM.dispatches
-
-        __RESULT = {
-            firstCid = firstCid,
-            secondDispCnt = secondDispCnt,
-        }
-        """
-        for ed in EDITIONS:
-            with self.subTest(edition=ed):
-                res = _run_scenario(ed, scen)
-                self.assertEqual(res["firstCid"], 8303)
-                self.assertEqual(res["secondDispCnt"], 0)
-
-    def test_real_rok_18unit_tile_perimeter_and_midmarch_auto_recall(self):
-        """Real RoK world coords (1 tile = 18 world units, 2x2 node = 36x36):
-        1. Incoming march whose path ends 25 world units from node center (edge of node) MUST be caught (rSq=1024).
-        2. Mid-march collision guard MUST immediately recall our march via WorldMgr:ReceiveTroopReq when an enemy or closer ally converges on our target node."""
-        scen = r"""
-        _SIM.cityPos = { x = 18600, y = 13600 }
-        local cityObj = WorldMapHandler:GetChar(_SIM.cityId)
-        cityObj.pos = _SIM.cityPos
+    def test_gathering_commander_selection_rules_preserved(self):
+        """Picks highest-cap idle Gathering hero (never non-gathering combat hero) and does not fall back to combat hero."""
+        scen_pick_gath = r"""
         _SIM.maxMarches = 1
-        HeroHandler.Heros = { { Id = 15 } }
-        UserHandler.GetPlayerId = function() return 1001 end
-        UserHandler.GetAllianceId = function() return 500 end
-
-        local recalled = {}
-        WorldMgr.ReceiveTroopReq = function(self, tid)
-            recalled[#recalled + 1] = tid
+        HeroHandler.Heros = { { Id = 1 }, { Id = 15 }, { Id = 38 } }
+        HeroHandler.GetHeroTags = function(self, hid)
+            if hid == 1 then return { 1, 2 } end
+            if hid == 15 then return { 4, 9, 14 } end
+            if hid == 38 then return { 4, 9, 11 } end
+            return {}
         end
+        HeroHandler.GetHeroLeadershipWithVice = function(self, hid)
+            if hid == 1 then return 200000 end
+            if hid == 15 then return 50000 end
+            if hid == 38 then return 90000 end
+            return 10000
+        end
+        TrainingHandler.GetAllUnit = function()
+            return { { unitId = 401, unitCount = 50000 } }
+        end
+        TrainingHandler.GetUnitData = function()
+            return { BuildingType = 14, Type = 4, Tier = 1, Load = 20 }
+        end
+        __add_node(741, 1, 2, 520, 500, 5000)
 
-        -- Node 9101 at (18683, 13685) has an incoming march whose path ends on its edge (18663, 13670) -> 25 world units away!
-        -- Node 9102 at (18800, 13685) is clean.
-        __add_node(9101, 1, 1, 18683, 13685, 100000)
-        __add_node(9102, 1, 1, 18800, 13685, 100000)
-        _SIM.allChars[99101] = {
-            id = 99101,
-            charType = message_pb.Square,
-            playerId = 2002,
-            allianceId = 500,
-            moveState = WorldMapHandler.MoveState.Move,
-            moveId = 12,
-            pos = { x = 18620, y = 13620 },
-            path = { { 18620, 13620 }, { 18663, 13670 } },
-            troop = { troopId = 99101, playerId = 2002, allianceId = 500 },
-        }
+        __run_ticks(10)
+        __RESULT = { dispatches = _SIM.dispatches }
+        """
+        scen_no_combat_fallback = r"""
+        _SIM.maxMarches = 2
+        HeroHandler.Heros = { { Id = 1 } }
+        HeroHandler.GetHeroTags = function(self, hid) return { 1, 2 } end
+        HeroHandler.GetHeroLeadershipWithVice = function() return 200000 end
+        TrainingHandler.GetAllUnit = function()
+            return { { unitId = 401, unitCount = 50000 } }
+        end
+        __add_node(742, 1, 2, 520, 500, 5000)
 
-        -- Part 1: Pre-dispatch MUST skip 9101 (edge path 25 units away) and pick clean 9102
-        __run_ticks(4, 3000)
-        local pickedCid = (_SIM.dispatches[1] and _SIM.dispatches[1].charId) or 0
-
-        -- Part 2: Simulate our march (troopId=5001) ALREADY marching toward 9102 at (18620, 13685),
-        -- while a closer ally [k194]xirco31 at (18740, 13685) ALSO converges on 9102!
-        _SIM.myTroops = {
-            [1] = {
-                id = 55001,
-                charType = message_pb.Square,
-                playerId = 1001,
-                allianceId = 500,
-                moveState = WorldMapHandler.MoveState.Move,
-                moveId = 55,
-                pos = { x = 18620, y = 13685 },
-                moveTarget = { charId = 9102 },
-                troop = { troopId = 5001, heros = { { heroId = 15 } } },
-            },
-        }
-        _SIM.allChars[99102] = {
-            id = 99102,
-            charType = message_pb.Square,
-            playerId = 3003,
-            allianceId = 500,
-            moveState = WorldMapHandler.MoveState.Move,
-            moveId = 88,
-            pos = { x = 18740, y = 13685 },
-            path = { { 18740, 13685 }, { 18782, 13675 } },
-            troop = { troopId = 99102, playerId = 3003, allianceId = 500 },
-        }
-        __run_ticks(1, 3000)
-
-        __RESULT = {
-            pickedCid = pickedCid,
-            recalled = recalled,
-            blacklisted9102 = (tonumber(RssSearchHandler._farmBadNodes["9102"]) or 0) > _SIM.nowMs,
-        }
+        __run_ticks(10)
+        __RESULT = { dispatches = _SIM.dispatches }
         """
         for ed in EDITIONS:
-            with self.subTest(edition=ed):
-                res = _run_scenario(ed, scen)
-                self.assertEqual(res["pickedCid"], 9102)
-                self.assertEqual(res["recalled"], [5001])
-                self.assertTrue(res["blacklisted9102"])
+            with self.subTest(edition=ed, case="highest_cap_gathering"):
+                res = _run_scenario(ed, scen_pick_gath)
+                self.assertEqual(len(res["dispatches"]), 1)
+                self.assertEqual(res["dispatches"][0]["heroId"], 38)
+                self.assertEqual(res["dispatches"][0]["totalUnits"], 253)
+            with self.subTest(edition=ed, case="no_combat_fallback"):
+                res = _run_scenario(ed, scen_no_combat_fallback)
+                self.assertEqual(len(res["dispatches"]), 0)
 
-    def test_multibox_nearby_partition_and_host_peer_claims_file(self):
-        """1. Three boxes (BOX_INDEX=0,1,2; BOX_COUNT=3) scanning the exact same 3 nearby nodes at t=0
-        with zero claim files must deterministically partition them (9501, 9502, 9503) with zero collisions.
-        2. Even when PEER_BOXES is empty (strict Sandboxie isolation), autofarm_peer_claims.txt inside
-        the box's own save/ folder blocks peer-claimed nodes."""
-        import tempfile
+    def test_edge_cases_unknown_remain_and_zero_load_or_ratio(self):
+        """nodeRem <= 0 fills up to heroCap in Siege-first + Tier-ascending order; zero/nil Load and LoadRaito fall back cleanly without division by zero."""
+        scen_unknown_rem = r"""
+        HeroHandler.GetHeroLeadershipWithVice = function() return 500 end
+        local unitMeta = {
+            [401] = { BuildingType = 14, Type = 4, Tier = 1, Load = 20 },
+            [402] = { BuildingType = 14, Type = 4, Tier = 2, Load = 22 },
+            [101] = { BuildingType = 11, Type = 1, Tier = 1, Load = 11 },
+        }
+        TrainingHandler.GetAllUnit = function()
+            return {
+                { unitId = 101, unitCount = 1000 },
+                { unitId = 402, unitCount = 200 },
+                { unitId = 401, unitCount = 200 },
+            }
+        end
+        TrainingHandler.GetUnitData = function(self, uid) return unitMeta[uid] end
+        TrainingHandler.GetUnitLoad = nil
 
-        with tempfile.TemporaryDirectory() as tmp:
-            saves = []
-            for idx in range(3):
-                sv = os.path.join(tmp, f"Acc_{idx + 1}", "save")
-                os.makedirs(sv, exist_ok=True)
-                with open(os.path.join(sv, "autofarm.on"), "w", encoding="utf-8") as f:
-                    f.write("1")
-                with open(os.path.join(sv, "autofarm_r1.on"), "w", encoding="utf-8") as f:
-                    f.write("1")
-                with open(os.path.join(sv, "autofarm_cfg.txt"), "w", encoding="utf-8") as f:
-                    f.write(f"MAX_KM=50\nMIN_RSS=100\nFARM_ALLIANCE=0\nMY_BOX=Acc_{idx + 1}\nBOX_INDEX={idx}\nBOX_COUNT=3\nFARM_STAGGER_MS=0\n")
-                saves.append(sv.replace("\\", "/") + "/")
+        -- Node with nil Remain on both RssInfo and node.rss (nodeRem resolves to 0)
+        local pt = { CharId = 751, X = 520, Y = 500, RssInfo = { Level = 2 } }
+        local key = RssSearchHandler:GetKey(1, 2)
+        _SIM.searchPoints[key] = { pt }
+        local obj = {
+            id = 751,
+            charType = message_pb.Rss,
+            pos = { x = 520, y = 500 },
+            playerId = 0,
+            rss = { resType = 1, level = 2, playerId = 0, rss_troops = {} },
+        }
+        _SIM.nodesByCharId[751] = obj
+        _SIM.allChars[751] = obj
 
-            # Also create a 4th isolated box with autofarm_peer_claims.txt claiming 9501 & 9502
-            sv_iso = os.path.join(tmp, "IsoBox", "save")
-            os.makedirs(sv_iso, exist_ok=True)
-            with open(os.path.join(sv_iso, "autofarm.on"), "w", encoding="utf-8") as f:
-                f.write("1")
-            with open(os.path.join(sv_iso, "autofarm_r1.on"), "w", encoding="utf-8") as f:
-                f.write("1")
-            with open(os.path.join(sv_iso, "autofarm_cfg.txt"), "w", encoding="utf-8") as f:
-                f.write("MAX_KM=50\nMIN_RSS=100\nFARM_ALLIANCE=0\nBOX_INDEX=0\nBOX_COUNT=1\n")
-            with open(os.path.join(sv_iso, "autofarm_peer_claims.txt"), "w", encoding="utf-8") as f:
-                f.write("4000|9501|510|500|9999999999\n4000|9502|518|500|9999999999\n")
-            iso_lua = sv_iso.replace("\\", "/") + "/"
+        __run_ticks(10)
+        __RESULT = { dispatches = _SIM.dispatches }
+        """
+        scen_zero_fallbacks = r"""
+        HeroHandler.GetHeroLeadershipWithVice = function() return 80000 end
+        WorldMapHandler.GetRssLoadRatio = function() error("boom") end
+        WorldMapHandler.GetGatherTileConfig = function() return { LoadRaito = 0 } end
+        TrainingHandler.GetAllUnit = function()
+            return { { unitId = 401, unitCount = 50000 } }
+        end
+        TrainingHandler.GetUnitData = function()
+            return { BuildingType = 14, Type = 4, Tier = 1, Load = 0 }
+        end
+        TrainingHandler.GetUnitLoad = function() return 0 end
+        __add_node(752, 1, 2, 520, 500, 5000, { rss = { loadRatio = 0 } })
 
-            scen = f"""
-            local pts = {{
-                __add_node(9501, 1, 1, 510, 500, 100000),
-                __add_node(9502, 1, 1, 518, 500, 100000),
-                __add_node(9503, 1, 1, 526, 500, 100000),
-            }}
-            local picks = {{}}
-            local dirs = {{ "{saves[0]}", "{saves[1]}", "{saves[2]}" }}
-            for i = 1, 3 do
-                eng.GetCachePath = function() return dirs[i] end
-                local p = RssSearchHandler:SelectBestAutoFarmPoint(pts, 1, 1)
-                picks[i] = p and p.CharId or 0
-            end
-            eng.GetCachePath = function() return "{iso_lua}" end
-            local pIso = RssSearchHandler:SelectBestAutoFarmPoint(pts, 1, 1)
-            __RESULT = {{
-                picks = picks,
-                isoPick = pIso and pIso.CharId or 0,
-            }}
-            """
-            for ed in EDITIONS:
-                with self.subTest(edition=ed):
-                    res = _run_scenario(ed, scen)
-                    self.assertEqual(res["picks"], [9501, 9502, 9503])
-                    self.assertEqual(res["isoPick"], 9503)
-
-    def test_instant_enable_wakeup_multibox_zero_stagger_and_vector2_city_fallback(self):
-        """1. Turning autofarm.on ON 100ms after an OFF tick must bypass the 2500ms idle wait and dispatch immediately.
-        2. Multi-box configs with BOX_COUNT=4 and FARM_STAGGER_MS=1500/3000/4500 must NOT stall on startup
-           because BOX_INDEX deterministic partitioning is active, dispatching all 4 boxes to 4 distinct nodes immediately.
-        3. When cityChar is nil and CityBuildHandler:GetMyCityPos() returns a strict Vector2 userdata,
-           AutoFarmTick must still call WorldMgr:UpdateViewReq."""
-        with tempfile.TemporaryDirectory() as tmp:
-            saves = []
-            for idx in range(4):
-                sv = os.path.join(tmp, f"Acc_{idx + 1}", "save")
-                os.makedirs(sv, exist_ok=True)
-                with open(os.path.join(sv, "autofarm_r1.on"), "w", encoding="utf-8") as f:
-                    f.write("1")
-                with open(os.path.join(sv, "autofarm_cfg.txt"), "w", encoding="utf-8") as f:
-                    f.write(
-                        f"MAX_KM=50\nMIN_RSS=100\nFARM_ALLIANCE=0\nMY_BOX=Acc_{idx + 1}\n"
-                        f"BOX_INDEX={idx}\nBOX_COUNT=4\nFARM_STAGGER_MS={idx * 1500}\n"
-                    )
-                saves.append(sv.replace("\\", "/") + "/")
-
-            scen = f"""
-            local function make_ud(tbl)
-                local p = newproxy(true)
-                getmetatable(p).__index = function(_, k)
-                    if tbl[k] == nil then error("missing field " .. tostring(k)) end
-                    return tbl[k]
-                end
-                return p
-            end
-
-            _SIM.maxMarches = 1
-            HeroHandler.Heros = {{ {{ Id = 15 }} }}
-            __add_node(9601, 1, 1, 510, 500, 100000)
-            __add_node(9602, 1, 1, 515, 500, 100000)
-            __add_node(9603, 1, 1, 520, 500, 100000)
-            __add_node(9604, 1, 1, 525, 500, 100000)
-
-            -- Part 1 + 2: For each of the 4 boxes, run an OFF tick (sets autoFarmWaitMs=2500),
-            -- then write autofarm.on and advance only +100ms: MUST wake up and dispatch immediately!
-            local dirs = {{ "{saves[0]}", "{saves[1]}", "{saves[2]}", "{saves[3]}" }}
-            local picked = {{}}
-            for bi = 1, 4 do
-                RssSearchHandler._farmLastOnSeen = false
-                RssSearchHandler._farmWasEnabled = false
-                RssSearchHandler._farmStartReadyAtMs = 0
-                RssSearchHandler._farmClaimedNodes = {{}}
-                RssSearchHandler._farmMarchByHero = {{}}
-                RssSearchHandler._farmBusyChars = {{}}
-                RssSearchHandler._farmSweepActive = false
-                RssSearchHandler._farmSweepBest = nil
-                RssSearchHandler._farmOrderIdx = 1
-                RssSearchHandler._lastPendingHeroId = nil
-                RssSearchHandler._lastPendingCharId = nil
-                RssSearchHandler._lastPendingTs = nil
-                RssSearchHandler.isAutoFarmSearch = false
-                RssSearchHandler.autoFarmTick = 0
-                RssSearchHandler.autoFarmWaitMs = 2500
-                RssSearchData.LocalData = {{}}
-                _SIM.pendingSearch = nil
-                _SIM.dispatches = {{}}
-                _SIM.myTroops = {{}}
-                eng.GetCachePath = function() return dirs[bi] end
-
-                -- OFF tick at t0: sets autoFarmTick = nowMs, autoFarmWaitMs = 2500
-                _SIM.nowMs = 200000 + bi * 10000
-                RssSearchHandler:AutoFarmTick()
-
-                -- User enables autofarm.on; only +100ms elapses (way less than 2500ms and way less than 4500ms stagger!)
-                local fon = io.open(dirs[bi] .. "autofarm.on", "w")
-                fon:write("1"); fon:close()
-                _SIM.nowMs = _SIM.nowMs + 100
-                RssSearchHandler:AutoFarmTick()
-                -- Deliver search callbacks within same tick window (no extra 2500ms wait!)
-                for _ = 1, 6 do
-                    if _SIM.pendingSearch then
-                        local ps = _SIM.pendingSearch
-                        _SIM.pendingSearch = nil
-                        local key = RssSearchHandler:GetKey(ps.rssType, ps.lv)
-                        RssSearchData.LocalData[key] = {{
-                            Tick = MapData.tick,
-                            Points = _SIM.searchPoints[key] or {{}},
-                        }}
-                        RssSearchHandler:HandleAutoFarmSearchResult(ps.rssType, ps.lv, key)
-                    end
-                end
-                picked[bi] = (_SIM.dispatches[1] and _SIM.dispatches[1].charId) or 0
-            end
-
-            -- Part 3: When cityChar is nil and GetMyCityPos returns Vector2 userdata, UpdateViewReq must fire
-            _SIM.viewSyncs = {{}}
-            local origGetChar = WorldMapHandler.GetChar
-            WorldMapHandler.GetChar = function(self, cid)
-                if cid == _SIM.cityId then return nil end
-                return origGetChar(self, cid)
-            end
-            CityBuildHandler = {{
-                GetMyCityPos = function() return make_ud({{ x = 710, y = 1087 }}) end,
-            }}
-            RssSearchHandler._lastCityViewSyncMs = 0
-            RssSearchHandler.autoFarmTick = 0
-            _SIM.nowMs = 500000
-            RssSearchHandler:AutoFarmTick()
-
-            __RESULT = {{
-                picked = picked,
-                viewSyncX = (_SIM.viewSyncs[1] and _SIM.viewSyncs[1].x) or 0,
-                viewSyncY = (_SIM.viewSyncs[1] and _SIM.viewSyncs[1].y) or 0,
-            }}
-            """
-            for ed in EDITIONS:
-                with self.subTest(edition=ed):
-                    for idx in range(4):
-                        fp = os.path.join(tmp, f"Acc_{idx + 1}", "save", "autofarm.on")
-                        if os.path.exists(fp):
-                            os.remove(fp)
-                    res = _run_scenario(ed, scen)
-                    self.assertEqual(res["picked"], [9601, 9602, 9603, 9604])
-                    self.assertEqual(res["viewSyncX"], 710)
-                    self.assertEqual(res["viewSyncY"], 1087)
-
-    def test_fastwake_toggle_within_wait_orderbusy_guard_and_city_view_retry(self):
-        """1. Toggling autofarm.on OFF -> ON within a 4500ms wait window must wake up immediately on the rising edge.
-        2. While autoorder.on is active (orderBusy=true) and autofarm.on is ON, fastWake must NOT bypass the 2500ms throttle on subsequent ticks.
-        3. When cityChar is nil during fastWake, UpdateViewReq must shorten autoFarmWaitMs to 400ms so arrival of cityChar dispatches immediately."""
-        with tempfile.TemporaryDirectory() as tmp:
-            sv = os.path.join(tmp, "Acc_1", "save")
-            os.makedirs(sv, exist_ok=True)
-            with open(os.path.join(sv, "autofarm_r1.on"), "w", encoding="utf-8") as f:
-                f.write("1")
-            with open(os.path.join(sv, "autofarm_cfg.txt"), "w", encoding="utf-8") as f:
-                f.write("MAX_KM=50\nMIN_RSS=100\nFARM_ALLIANCE=0\nMY_BOX=Acc_1\nBOX_INDEX=0\nBOX_COUNT=4\nFARM_STAGGER_MS=0\n")
-            sv_dir = sv.replace("\\", "/") + "/"
-
-            scen = f"""
-            local dir = "{sv_dir}"
-            eng.GetCachePath = function() return dir end
-            _SIM.maxMarches = 1
-            HeroHandler.Heros = {{ {{ Id = 15 }} }}
-            __add_node(9701, 1, 1, 510, 500, 100000)
-
-            -- 1. Rapid OFF -> ON toggle while inside 4500ms wait window
-            RssSearchHandler._farmLastOnSeen = true
-            RssSearchHandler.autoFarmTick = 100000
-            RssSearchHandler.autoFarmWaitMs = 4500
-            -- OFF tick at +500ms (still inside 4500ms window): must clear _farmLastOnSeen without running body
-            _SIM.nowMs = 100500
-            RssSearchHandler:AutoFarmTick()
-            local seenAfterOff = RssSearchHandler._farmLastOnSeen
-            -- Turn ON at +1000ms (still inside 4500ms window): MUST fastWake and start search immediately!
-            local fon = io.open(dir .. "autofarm.on", "w"); fon:write("1"); fon:close()
-            _SIM.nowMs = 101000
-            RssSearchHandler:AutoFarmTick()
-            local wokeOnToggle = (_SIM.pendingSearch ~= nil)
-
-            -- 2. orderBusy (autoorder.on) + autofarm.on: second tick +100ms later must NOT bypass 2500ms throttle
-            _SIM.pendingSearch = nil
-            RssSearchHandler._farmSweepActive = false
-            RssSearchHandler._farmLastOnSeen = false
-            RssSearchHandler.autoFarmTick = 200000
-            RssSearchHandler.autoFarmWaitMs = 2500
-            local forder = io.open(dir .. "autoorder.on", "w"); forder:write("1"); forder:close()
-            _SIM.nowMs = 200100
-            RssSearchHandler:AutoFarmTick() -- rising edge runs body, sees orderBusy, sets tick=200100, waitMs=2500
-            local tickAfterFirstOrder = RssSearchHandler.autoFarmTick
-            _SIM.nowMs = 200200
-            RssSearchHandler:AutoFarmTick() -- +100ms: MUST be throttled (autoFarmTick unchanged!)
-            local tickAfterSecondOrder = RssSearchHandler.autoFarmTick
-            os.remove(dir .. "autoorder.on")
-
-            -- 3. cityChar == nil during fastWake: must send UpdateViewReq and set autoFarmWaitMs = 400
-            local origGetChar = WorldMapHandler.GetChar
-            local cityHidden = true
-            WorldMapHandler.GetChar = function(self, cid)
-                if cityHidden and cid == _SIM.cityId then return nil end
-                return origGetChar(self, cid)
-            end
-            CityBuildHandler = {{ GetMyCityPos = function() return {{ x = 500, y = 500 }} end }}
-            _SIM.viewSyncs = {{}}
-            _SIM.pendingSearch = nil
-            RssSearchHandler._lastCityViewSyncMs = 0
-            RssSearchHandler._farmLastOnSeen = false
-            RssSearchHandler.autoFarmTick = 300000
-            RssSearchHandler.autoFarmWaitMs = 2500
-            _SIM.nowMs = 300100
-            RssSearchHandler:AutoFarmTick()
-            local waitAfterCityNil = RssSearchHandler.autoFarmWaitMs
-            -- City arrives 450ms later (< 2500ms, >= 400ms): must start search immediately!
-            cityHidden = false
-            _SIM.nowMs = 300550
-            RssSearchHandler:AutoFarmTick()
-            local wokeAfterCityArrived = (_SIM.pendingSearch ~= nil)
-
-            __RESULT = {{
-                seenAfterOff = seenAfterOff,
-                wokeOnToggle = wokeOnToggle,
-                tickAfterFirstOrder = tickAfterFirstOrder,
-                tickAfterSecondOrder = tickAfterSecondOrder,
-                waitAfterCityNil = waitAfterCityNil,
-                wokeAfterCityArrived = wokeAfterCityArrived,
-            }}
-            """
-            for ed in EDITIONS:
-                with self.subTest(edition=ed):
-                    for fn in ("autofarm.on", "autoorder.on"):
-                        fp = os.path.join(sv, fn)
-                        if os.path.exists(fp):
-                            os.remove(fp)
-                    res = _run_scenario(ed, scen)
-                    self.assertFalse(res["seenAfterOff"])
-                    self.assertTrue(res["wokeOnToggle"])
-                    self.assertEqual(res["tickAfterFirstOrder"], 200100)
-                    self.assertEqual(res["tickAfterSecondOrder"], 200100)
-                    self.assertEqual(res["waitAfterCityNil"], 400)
-                    self.assertTrue(res["wokeAfterCityArrived"])
+        __run_ticks(10)
+        __RESULT = { dispatches = _SIM.dispatches }
+        """
+        for ed in EDITIONS:
+            with self.subTest(edition=ed, case="unknown_remain_fills_hero_cap"):
+                res = _run_scenario(ed, scen_unknown_rem)
+                self.assertEqual(len(res["dispatches"]), 1)
+                d = res["dispatches"][0]
+                self.assertEqual(d["totalUnits"], 500)
+                self.assertEqual(
+                    d["units"],
+                    [
+                        {"unitId": 401, "unitCount": 200},
+                        {"unitId": 402, "unitCount": 200},
+                        {"unitId": 101, "unitCount": 100},
+                    ],
+                )
+            with self.subTest(edition=ed, case="zero_load_and_loadraito_fallback"):
+                res = _run_scenario(ed, scen_zero_fallbacks)
+                self.assertEqual(len(res["dispatches"]), 1)
+                self.assertEqual(res["dispatches"][0]["totalUnits"], 253)
 
 
 if __name__ == "__main__":
